@@ -279,6 +279,7 @@ Type `/read-aloud` in Claude Code. You should see and hear "Read-aloud is on for
 - **You hear nothing after a reply:** type `/read-aloud status`. Speech is off until you turn it on in each session.
 - **`/read-aloud` gets an answer from Claude instead of "Read-aloud is on/off for this session":** the `UserPromptExpansion` hook is not registered or not loaded. Run `/hooks` to check, and run `install.sh` again if it is missing.
 - **Speech is on, but you hear nothing:** run the step 4 test (`--speak`) to see errors from the engine. If that is silent too, run the engine test from step 1, 2, or 3.
+- **`/read-aloud off`, `--off`, or `--stop` says that the reader lock is busy:** another read-aloud process held the lock for more than 5 seconds, so nothing changed. Run the command again. `--off` and `--stop` exit with code 1 in this case.
 - **`install.sh` says that managed settings block user hooks:** ask your administrator. The hooks cannot run while `allowManagedHooksOnly` or `disableAllHooks` is set.
 - **`install.sh` cannot download a Piper voice:** check the voice name and your network, then run the script again.
 - **An unknown engine name:** the script prints `speak-reply: unknown SPEAK_ENGINE` and exits with code 1.

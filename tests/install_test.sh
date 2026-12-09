@@ -313,6 +313,32 @@ sleep 3
 check "--off stops the reading in progress" [ ! -e "$SPOKEN" ]
 check "--off turns speech off for every session" [ "$("$HOOK" --status)" = "Read-aloud is on for 0 session(s)." ]
 
+# Commands that cannot take the reader lock must fail and leave the state as it is.
+# The lock times out after 5 seconds, so all three run during one hold.
+read_aloud on >/dev/null
+sleep 0.5
+exec 7>"$RUN_DIR/reader.lock"
+flock 7
+"$HOOK" --off >"$WORK/off.out" 2>&1 &
+OFF=$!
+"$HOOK" --stop >"$WORK/stop.out" 2>&1 &
+STOP=$!
+read_aloud off >"$WORK/session-off.out" &
+SESSION_OFF=$!
+wait "$OFF"
+OFF_STATUS=$?
+wait "$STOP"
+STOP_STATUS=$?
+wait "$SESSION_OFF"
+exec 7>&-
+check "--off fails when the reader lock is busy" [ "$OFF_STATUS" -ne 0 ]
+check "--off does not report success when the lock is busy" bash -c "! grep -q 'is off for all sessions' '$WORK/off.out'"
+check "--stop fails when the reader lock is busy" [ "$STOP_STATUS" -ne 0 ]
+check "/read-aloud off reports a busy lock" grep -q "could not turn off" "$WORK/session-off.out"
+check "a busy lock leaves speech on" [ -e "$SESSIONS_DIR/session-a" ]
+"$HOOK" --off >/dev/null
+check "--off succeeds when the lock is free" [ "$("$HOOK" --status)" = "Read-aloud is on for 0 session(s)." ]
+
 OTHER=$(jq -n '{command_name: "deploy", command_args: ""}' | "$HOOK" --command)
 check "the expansion hook ignores other commands" [ -z "$OTHER" ]
 

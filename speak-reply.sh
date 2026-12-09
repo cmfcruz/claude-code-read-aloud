@@ -103,7 +103,8 @@ stop_reading() {
   [ -z "${1:-}" ] || [ "$1" = "$owner" ] || return 0
   # Signal only the reader that wrote the record, not a later process that reuses its PID
   [ -n "$pid" ] && [ "$(start_time "$pid")" = "$started" ] || return 0
-  kill -- -"$pid" 2>/dev/null
+  # A reader that ended on its own in the meantime is not an error
+  kill -- -"$pid" 2>/dev/null || true
 }
 
 # Stops the previous reading and starts one for SESSION, TEXT, and the session's switch FILE.
@@ -145,7 +146,7 @@ disable_session() {
 
 # Removes every switch and stops any reading. Call it through locked.
 disable_all() {
-  find "$SESSIONS_DIR" -type f -delete 2>/dev/null
+  [ ! -d "$SESSIONS_DIR" ] || find "$SESSIONS_DIR" -type f -delete || return 1
   stop_reading
 }
 
@@ -173,7 +174,10 @@ set_session() {
       ;;
     off)
       # Under the lock, so that a Stop hook cannot start a reading after this returns
-      locked disable_session "$file" "$session"
+      if ! locked disable_session "$file" "$session"; then
+        echo "Read-aloud could not turn off for this session, because the reader lock is busy. Try again."
+        return 1
+      fi
       ;;
     status) ;;
     *)
@@ -186,11 +190,17 @@ set_session() {
 
 case "$1" in
   --stop)
-    locked stop_reading
+    if ! locked stop_reading; then
+      echo "speak-reply: could not stop the reading, because the reader lock is busy. Try again." >&2
+      exit 1
+    fi
     exit 0
     ;;
   --off)
-    locked disable_all
+    if ! locked disable_all; then
+      echo "speak-reply: could not turn read-aloud off, because the reader lock is busy. Try again." >&2
+      exit 1
+    fi
     echo "Read-aloud is off for all sessions."
     exit 0
     ;;
