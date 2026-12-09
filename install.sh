@@ -47,9 +47,9 @@ die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 
 # --- Wizard helpers: prompts go to stderr, answers come from the terminal ---
 
+# Answers always run in $(...), so this cannot stop the installer. Main checks the terminal first.
 read_answer() {
   local reply
-  [ -r /dev/tty ] || die "no terminal for the wizard. Run with -y to use the default answers."
   IFS= read -r reply </dev/tty || reply=
   printf '%s' "$reply"
 }
@@ -134,9 +134,15 @@ need_commands() {
   done
   [ ${#missing[@]} -eq 0 ] && return
   say "Missing packages: ${missing[*]}"
-  ask_yn "Install them with 'sudo apt install ${missing[*]}'?" y \
+  ask_yn "Install them with 'sudo apt-get install ${missing[*]}'?" y \
     || die "these packages are required: ${missing[*]}"
-  sudo apt install "${missing[@]}"
+  # Fresh systems may have no package lists yet. With -y, apt must not ask either.
+  sudo apt-get update
+  if [ "$ASSUME_YES" = 1 ]; then
+    sudo apt-get install -y "${missing[@]}"
+  else
+    sudo apt-get install "${missing[@]}"
+  fi
 }
 
 find_uv() {
@@ -157,12 +163,52 @@ ensure_uv() {
 
 # Prints the Python interpreter of a piper-tts command, if the command is piper-tts.
 # This also rejects the unrelated 'piper' apt package (a gaming mouse tool).
+# It tries the shebang interpreter (also '#!/usr/bin/env python3'), then the python next to
+# the script, which covers virtual environments whose launcher starts with '#!/bin/sh'.
 piper_python() {
-  local bin=$1 py
+  local bin=$1 script line py
+  local -a words
   [ -x "$bin" ] || return 1
-  py=$(head -1 "$(readlink -f "$bin")" | sed -n 's/^#![[:space:]]*//p')
-  [ -n "$py" ] && [ -x "$py" ] && "$py" -c 'import piper_tts' 2>/dev/null || return 1
-  echo "$py"
+  script=$(readlink -f "$bin")
+  line=$(head -1 "$script")
+  case "$line" in '#!'*) read -r -a words <<<"${line#\#!}" ;; *) words=() ;; esac
+  for py in \
+    "${words[0]:-}" \
+    "$([ "${words[0]##*/}" = env ] && command -v "${words[1]:-}" 2>/dev/null || true)" \
+    "${script%/*}/python"; do
+    if [ -n "$py" ] && [ -x "$py" ] && "$py" -c 'import piper_tts' 2>/dev/null; then
+      echo "$py"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Reads settings.json into SETTINGS_JSON. A missing or empty file counts as no settings.
+# Anything else must be one JSON object.
+load_settings() {
+  SETTINGS_JSON='{}'
+  [ -f "$SETTINGS" ] || return 0
+  SETTINGS_JSON=$(jq -s 'if length == 0 then {}
+    elif length == 1 and (.[0] | type) == "object" then .[0]
+    else error("not one JSON object") end' "$SETTINGS" 2>/dev/null) \
+    || die "$SETTINGS is not a JSON object. Fix it, then run this script again."
+}
+
+# Prints the speed of the read-aloud Stop hook that is registered now: its SPEAK_SPEED, or its
+# engine's default when it has none. Prints nothing when no read-aloud hook is registered.
+registered_speed() {
+  local cmd
+  cmd=$(jq -r '[.hooks.Stop[]?.hooks[]? | .command // "" | select(test("speak-reply\\.sh"))][0] // empty' \
+    <<<"$SETTINGS_JSON")
+  [ -n "$cmd" ] || return 0
+  if [[ "$cmd" =~ (^|[[:space:]])SPEAK_SPEED=([0-9.]+) ]]; then
+    echo "${BASH_REMATCH[2]}"
+  elif [[ "$cmd" =~ (^|[[:space:]])SPEAK_ENGINE=piper([[:space:]]|$) ]]; then
+    echo 1.5
+  else
+    echo 1
+  fi
 }
 
 # --- Engines ---
@@ -304,14 +350,7 @@ register_hook() {
 
   say "Registering the hooks in $SETTINGS"
   mkdir -p "$CLAUDE_DIR"
-  # A missing or empty file counts as no settings. Anything else must be one JSON object.
-  settings='{}'
-  if [ -f "$SETTINGS" ]; then
-    settings=$(jq -s 'if length == 0 then {}
-      elif length == 1 and (.[0] | type) == "object" then .[0]
-      else error("not one JSON object") end' "$SETTINGS" 2>/dev/null) \
-      || die "$SETTINGS is not a JSON object. Fix it, then run this script again."
-  fi
+  settings=$SETTINGS_JSON
 
   current=$(jq -r '(.hooks // {}) | to_entries[]
     | select(.key == "Stop" or .key == "UserPromptExpansion") | .key as $event
@@ -331,10 +370,13 @@ register_hook() {
   # Remove only the read-aloud handlers, then add the new ones. Other hooks stay.
   tmp=$(mktemp)
   jq --arg stop "$stop_cmd" --arg expand "$expand_cmd" '
+    def is_reader: (.command // "") | test("speak-reply\\.sh");
+    # Change only entries that hold a read-aloud handler; keep every other entry as it is
     def without_reader:
       [ (. // [])[]
-        | .hooks |= map(select((.command // "") | test("speak-reply\\.sh") | not))
-        | select(.hooks | length > 0) ];
+        | if (.hooks | type) == "array" and any(.hooks[]; is_reader)
+          then .hooks |= map(select(is_reader | not)) | select(.hooks | length > 0)
+          else . end ];
     .hooks //= {}
     | .hooks.Stop = ((.hooks.Stop | without_reader) + [ { hooks: [ { type: "command", command: $stop } ] } ])
     | .hooks.UserPromptExpansion = ((.hooks.UserPromptExpansion | without_reader)
@@ -343,8 +385,8 @@ register_hook() {
 
   # Report success only if the new settings hold both hooks
   if ! jq -e --arg stop "$stop_cmd" --arg expand "$expand_cmd" '
-    ([.hooks.Stop[].hooks[].command] | index($stop) != null)
-    and ([.hooks.UserPromptExpansion[] | select(.matcher == "^read-aloud$") | .hooks[].command]
+    ([.hooks.Stop[].hooks[]?.command] | index($stop) != null)
+    and ([.hooks.UserPromptExpansion[] | select(.matcher == "^read-aloud$") | .hooks[]?.command]
       | index($expand) != null)' "$tmp" >/dev/null; then
     rm -f "$tmp"
     die "the new settings do not contain both hooks. $SETTINGS was not changed."
@@ -388,6 +430,15 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+# Every question reads the terminal inside $(...), where a failure cannot stop this script.
+# So check here, once, that the terminal can be opened (-r on /dev/tty is not enough).
+if [ "$ASSUME_YES" != 1 ] && ! { : </dev/tty; } 2>/dev/null; then
+  die "no terminal for the wizard. Run with -y to use the default answers."
+fi
+
+need_commands jq:jq setsid:util-linux
+load_settings
+
 [ -n "$ENGINE" ] || ENGINE=$(ask_choice "Which speech engine do you want to use?" piper espeak-ng piper kokoro)
 case "$ENGINE" in
   espeak-ng) DEFAULT_VOICE='' ENGINE_SPEED=1 ;;
@@ -399,15 +450,15 @@ if [ -z "$VOICE" ] && [ -n "$DEFAULT_VOICE" ]; then
   VOICE=$(ask_text "Which $ENGINE voice?" "$DEFAULT_VOICE")
 fi
 if [ -z "$SPEED" ]; then
-  # Default to the speed of the hook that is already registered
-  DEFAULT_SPEED=$(grep -oE 'SPEAK_SPEED=[0-9.]+' "$SETTINGS" 2>/dev/null | head -1 | cut -d= -f2 || true)
+  # Default to the speed of the read-aloud hook that is already registered
+  DEFAULT_SPEED=$(registered_speed)
   SPEED=$(ask_text "Speech speed (1 is normal, 1.5 is 1.5 times faster)?" "${DEFAULT_SPEED:-$ENGINE_SPEED}")
 fi
-if ! [[ "$SPEED" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v s="$SPEED" 'BEGIN { exit !(s >= 0.5 && s <= 3) }'; then
-  die "the speed must be a number from 0.5 to 3, not '$SPEED'"
+# The hook's own check, so the installer and the hook accept the same values
+if ! PROBLEM=$(SPEAK_ENGINE=$ENGINE SPEAK_SPEED=$SPEED "$SRC_DIR/speak-reply.sh" --check 2>&1); then
+  die "${PROBLEM#speak-reply: }"
 fi
 
-need_commands jq:jq setsid:util-linux
 check_hook_policy
 
 case "$ENGINE" in

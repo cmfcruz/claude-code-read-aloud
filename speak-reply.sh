@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Reads Claude Code's last assistant reply aloud.
 # Pick the speech engine with SPEAK_ENGINE: espeak-ng (default), piper, or kokoro.
-# SPEAK_SPEED is a speed multiplier for all engines, such as 1.5 (default: 1.5 for piper, 1 for others).
+# SPEAK_SPEED is a speed multiplier from 0.5 to 3 (default: 1.5 for piper, 1 for others).
 # Speech is off by default. /read-aloud turns it on or off for one Claude Code session.
 # --command is the UserPromptExpansion hook for /read-aloud [on|off|status].
 # --stop stops the current reading; --off turns speech off for every session; --status counts them.
+# --check only validates SPEAK_ENGINE and SPEAK_SPEED; install.sh uses it.
 # shellcheck disable=SC2119,SC2120,SC2329 # some functions run indirectly, through locked "$@"
 
 ENGINE=${SPEAK_ENGINE:-espeak-ng}
@@ -23,6 +24,17 @@ PIDFILE=$RUN_DIR/reader.pid
 LOCKFILE=$RUN_DIR/reader.lock
 SESSIONS_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/claude-read-aloud/sessions
 
+# Every mode checks the settings first, so a mistake shows up as an error, not as silence
+case "$ENGINE" in
+  espeak-ng | piper | kokoro) ;;
+  *) echo "speak-reply: unknown SPEAK_ENGINE '$ENGINE'" >&2; exit 1 ;;
+esac
+if ! [[ "$SPEED" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v s="$SPEED" 'BEGIN { exit !(s >= 0.5 && s <= 3) }'; then
+  echo "speak-reply: SPEAK_SPEED must be a number from 0.5 to 3, not '$SPEED'" >&2
+  exit 1
+fi
+[ "${1:-}" = --check ] && exit 0
+
 # Prints field N of /proc/PID/stat, counted from the field after the command name
 stat_field() {
   [ -r "/proc/$1/stat" ] && sed 's/.*) //' "/proc/$1/stat" | cut -d' ' -f"$2"
@@ -35,16 +47,25 @@ start_time() {
 
 # Creates the runtime directory, and refuses one that another user owns or can write to
 private_run_dir() {
-  [ -d "$RUN_DIR" ] || { mkdir -p "${RUN_DIR%/*}" && mkdir -m 700 "$RUN_DIR"; } 2>/dev/null
-  if [ ! -O "$RUN_DIR" ] || [ -n "$(find "$RUN_DIR" -maxdepth 0 -perm /022)" ]; then
-    echo "speak-reply: $RUN_DIR must belong to you and be private" >&2
-    return 1
-  fi
+  [ -d "$RUN_DIR" ] || [ -L "$RUN_DIR" ] || { mkdir -p "${RUN_DIR%/*}" && mkdir -m 700 "$RUN_DIR"; } 2>/dev/null
+  [ ! -L "$RUN_DIR" ] && [ -d "$RUN_DIR" ] && [ -O "$RUN_DIR" ] \
+    && [ -z "$(find "$RUN_DIR" -maxdepth 0 -perm /022)" ]
 }
 
 # Runs a command while it holds the reader lock. The lock covers the reader record.
+# Returns 2 when the runtime directory is not private, 3 when the lock stays busy.
 locked() {
-  private_run_dir && (flock -w 5 9 && "$@") 9>"$LOCKFILE"
+  private_run_dir || return 2
+  (flock -w 5 9 || exit 3; "$@") 9>"$LOCKFILE"
+}
+
+# Prints why locked failed, for its exit status
+lock_problem() {
+  case "$1" in
+    2) echo "$RUN_DIR is not a private directory that belongs to you" ;;
+    3) echo "the reader lock is busy. Try again" ;;
+    *) echo "an unexpected error occurred" ;;
+  esac
 }
 
 # Removes the reader record if it still describes this reader
@@ -56,42 +77,37 @@ clear_record() {
 }
 
 # Detached mode: speak stdin with the chosen engine
-if [ "$1" = "--speak" ]; then
+if [ "${1:-}" = --speak ]; then
   WAV=''
   # Remove the audio and the record on exit, also when a new reply or --stop ends this reading
   trap 'rm -f "$WAV"; locked clear_record' EXIT
   trap 'exit 143' TERM INT HUP
   # install.sh calls this mode directly, before any reply has created the runtime directory
-  private_run_dir || exit 1
-  case "$ENGINE" in
-    piper | kokoro) WAV=$(mktemp "$RUN_DIR/reading-XXXXXX.wav") || exit 1 ;;
-  esac
+  if ! private_run_dir; then
+    echo "speak-reply: $(lock_problem 2)" >&2
+    exit 1
+  fi
   case "$ENGINE" in
     espeak-ng)
       # 170 words per minute at speed 1
-      espeak-ng -s "$(awk -v s="$SPEED" 'BEGIN { printf "%d", 170 * s }')" ${ESPEAK_VOICE:+-v "$ESPEAK_VOICE"}
+      espeak-ng -s "$(awk -v s="$SPEED" 'BEGIN { printf "%d", 170 * s }')" ${ESPEAK_VOICE:+-v "$ESPEAK_VOICE"} || exit 1
       ;;
     piper)
+      WAV=$(mktemp "$RUN_DIR/reading-XXXXXX.wav") || exit 1
       # Piper sets phoneme length, so a faster speed is a smaller length scale
       # The text goes in on stdin: an argument is visible to other users and has a size limit
       "$PIPER_BIN" --data-dir "$PIPER_DATA_DIR" -m "$PIPER_VOICE" -f "$WAV" \
-        --length-scale "$(awk -v s="$SPEED" 'BEGIN { printf "%.3f", 1 / s }')" && aplay -q "$WAV"
+        --length-scale "$(awk -v s="$SPEED" 'BEGIN { printf "%.3f", 1 / s }')" || exit 1
       ;;
     kokoro)
+      WAV=$(mktemp "$RUN_DIR/reading-XXXXXX.wav") || exit 1
       # Offline: the model is already in the Hugging Face cache from setup
-      HF_HUB_OFFLINE=1 "$KOKORO_PYTHON" -m kokoro --voice "$KOKORO_VOICE" --speed "$SPEED" -o "$WAV" && aplay -q "$WAV"
+      HF_HUB_OFFLINE=1 "$KOKORO_PYTHON" -m kokoro --voice "$KOKORO_VOICE" --speed "$SPEED" -o "$WAV" || exit 1
       ;;
   esac
+  # Piper and Kokoro write a WAV file first; play it
+  [ -z "$WAV" ] || aplay -q "$WAV"
   exit
-fi
-
-case "$ENGINE" in
-  espeak-ng | piper | kokoro) ;;
-  *) echo "speak-reply: unknown SPEAK_ENGINE '$ENGINE'" >&2; exit 1 ;;
-esac
-if ! [[ "$SPEED" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v s="$SPEED" 'BEGIN { exit !(s > 0) }'; then
-  echo "speak-reply: SPEAK_SPEED must be a number above 0, not '$SPEED'" >&2
-  exit 1
 fi
 
 # Stops the current reading. With a session ID, only a reading that this session started.
@@ -158,7 +174,7 @@ session_file() {
 
 # Turns speech on or off for one session, or switches it (toggle). Prints the state.
 set_session() {
-  local session=$1 want=$2 file
+  local session=$1 want=$2 file status
   if ! file=$(session_file "$session"); then
     echo "Read-aloud cannot use the ID of this session."
     return 1
@@ -174,8 +190,13 @@ set_session() {
       ;;
     off)
       # Under the lock, so that a Stop hook cannot start a reading after this returns
-      if ! locked disable_session "$file" "$session"; then
-        echo "Read-aloud could not turn off for this session, because the reader lock is busy. Try again."
+      locked disable_session "$file" "$session"
+      status=$?
+      if [ "$status" -eq 2 ]; then
+        # No reading can start without the runtime directory, so removing the switch is enough
+        rm -f "$file"
+      elif [ "$status" -ne 0 ]; then
+        echo "Read-aloud could not turn off for this session, because $(lock_problem "$status")."
         return 1
       fi
       ;;
@@ -188,17 +209,42 @@ set_session() {
   if [ -e "$file" ]; then echo "Read-aloud is on for this session."; else echo "Read-aloud is off for this session."; fi
 }
 
-case "$1" in
+# Reads fields from the hook JSON on stdin with one jq call: read_fields VAR FILTER [VAR FILTER]...
+# Each filter must give a string. NUL separates the fields, so a field may hold newlines.
+read_fields() {
+  local fields=("$@") filter='' input value i
+  for ((i = 0; i < ${#fields[@]}; i += 2)); do
+    printf -v "${fields[i]}" '%s' ''
+    filter+="${filter:+, }(${fields[i + 1]}), \"\\u0000\""
+  done
+  input=$(cat)
+  i=0
+  while IFS= read -r -d '' value; do
+    printf -v "${fields[i]}" '%s' "$value"
+    i=$((i + 2))
+  done < <(jq -j "$filter" <<<"$input")
+}
+
+case "${1:-}" in
   --stop)
-    if ! locked stop_reading; then
-      echo "speak-reply: could not stop the reading, because the reader lock is busy. Try again." >&2
+    locked stop_reading
+    status=$?
+    if [ "$status" -ne 0 ]; then
+      echo "speak-reply: could not stop the reading, because $(lock_problem "$status")." >&2
       exit 1
     fi
     exit 0
     ;;
   --off)
-    if ! locked disable_all; then
-      echo "speak-reply: could not turn read-aloud off, because the reader lock is busy. Try again." >&2
+    locked disable_all
+    status=$?
+    if [ "$status" -eq 2 ]; then
+      # Turn speech off anyway; only the reading in progress cannot be stopped safely
+      [ ! -d "$SESSIONS_DIR" ] || find "$SESSIONS_DIR" -type f -delete
+      echo "speak-reply: speech is off for all sessions, but the current reading could not be stopped, because $(lock_problem 2)." >&2
+      exit 1
+    elif [ "$status" -ne 0 ]; then
+      echo "speak-reply: could not turn read-aloud off, because $(lock_problem "$status")." >&2
       exit 1
     fi
     echo "Read-aloud is off for all sessions."
@@ -210,12 +256,12 @@ case "$1" in
     ;;
   --command)
     # /read-aloud: change the switch here, then block the expansion so no model turn runs
-    INPUT=$(cat)
-    [ "$(jq -r '.command_name // empty' <<<"$INPUT")" = read-aloud ] || exit 0
-    SESSION=$(jq -r '.session_id // empty' <<<"$INPUT")
-    ARGS=$(jq -r '.command_args // ""' <<<"$INPUT" | tr -d '[:space:]')
+    read_fields COMMAND_NAME '.command_name // ""' SESSION '.session_id // ""' ARGS '.command_args // ""'
+    [ "$COMMAND_NAME" = read-aloud ] || exit 0
+    ARGS=$(tr -d '[:space:]' <<<"$ARGS")
     WANT=${ARGS:-toggle}
     # Speak the confirmation only when the command turned speech on
+    # shellcheck disable=SC2153 # read_fields assigns SESSION
     if MESSAGE=$(set_session "$SESSION" "$WANT") && [ "$WANT" != status ] \
       && FILE=$(session_file "$SESSION") && [ -e "$FILE" ]; then
       start_reading "$SESSION" "$MESSAGE" "$FILE"
@@ -225,18 +271,16 @@ case "$1" in
     ;;
 esac
 
-INPUT=$(cat)
+read_fields SESSION '.session_id // ""' ACTIVE '.stop_hook_active // false | tostring' \
+  TEXT '.last_assistant_message // ""'
 
 # Speech is off unless this session turned it on. start_reading checks again under the lock.
-SESSION=$(jq -r '.session_id // empty' <<<"$INPUT")
 if ! FILE=$(session_file "$SESSION") || [ ! -e "$FILE" ]; then
   exit 0
 fi
 
 # Loop guard: don't re-speak if a stop hook already continued the turn
-[ "$(jq -r '.stop_hook_active // false' <<<"$INPUT")" = "true" ] && exit 0
-
-TEXT=$(jq -r '.last_assistant_message // empty' <<<"$INPUT")
+[ "$ACTIVE" = true ] && exit 0
 [ -n "$TEXT" ] || exit 0
 
 # Replace fenced code blocks, then strip links and markdown symbols

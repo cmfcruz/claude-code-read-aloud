@@ -30,6 +30,8 @@ printf '%s\n' "\$text" >>"$PLAYED"
 printf 'ARGS: %s\n%s\n' "\$*" "\$text" >"$SPOKEN"
 EOF
 chmod +x "$WORK/bin/espeak-ng"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$WORK/bin/aplay"
+chmod +x "$WORK/bin/aplay"
 export PATH=$WORK/bin:$PATH
 
 FAILED=0
@@ -44,11 +46,11 @@ check() {
   fi
 }
 
-stop_commands() { jq -r '.hooks.Stop[].hooks[].command' "$SETTINGS"; }
-expansion_hook() { jq -c '.hooks.UserPromptExpansion[]? | select(.matcher == "^read-aloud$") | .hooks[].command' "$SETTINGS"; }
+stop_commands() { jq -r '.hooks.Stop[].hooks[]?.command' "$SETTINGS"; }
+expansion_hook() { jq -c '.hooks.UserPromptExpansion[]? | select(.matcher == "^read-aloud$") | .hooks[]?.command' "$SETTINGS"; }
 # shellcheck disable=SC2329 # called through check
 has_backup() { compgen -G "$SETTINGS.bak-*" >/dev/null; }
-reader_count() { jq '[.hooks.Stop[].hooks[] | select(.command | test("speak-reply"))] | length' "$SETTINGS"; }
+reader_count() { jq '[.hooks.Stop[].hooks[]? | select((.command // "") | test("speak-reply"))] | length' "$SETTINGS"; }
 
 # Waits for the detached reader to write the spoken text
 wait_spoken() {
@@ -119,6 +121,74 @@ echo '[]' >"$SETTINGS"
 check "install rejects settings that are not a JSON object" [ $? -ne 0 ]
 check "install leaves rejected settings unchanged" [ "$(cat "$SETTINGS")" = "[]" ]
 cp "$WORK/settings.saved" "$SETTINGS"
+
+# --- Review fixes in install.sh ---
+
+# Without a terminal, the wizard must stop instead of taking every default
+cp "$SETTINGS" "$WORK/settings.before"
+setsid -w "$ROOT/install.sh" espeak-ng </dev/null >"$WORK/install-notty.log" 2>&1
+check "install without -y and without a terminal stops" [ $? -ne 0 ]
+check "install says that it needs a terminal" grep -q "no terminal" "$WORK/install-notty.log"
+check "install without a terminal changes nothing" cmp -s "$WORK/settings.before" "$SETTINGS"
+
+# Entries without a read-aloud handler stay as they are, even unusual ones
+jq '.hooks.Stop = [{"matcher": ""}] + .hooks.Stop | .hooks.UserPromptExpansion = [{"hooks": []}] + .hooks.UserPromptExpansion' \
+  "$SETTINGS" >"$WORK/s.json" && cat "$WORK/s.json" >"$SETTINGS"
+"$ROOT/install.sh" -y espeak-ng en-us --speed 1.2 </dev/null >"$WORK/install-odd.log" 2>&1
+check "install accepts an entry without a hooks array" [ $? -eq 0 ]
+check "install keeps an entry without a hooks array" \
+  [ "$(jq '[.hooks.Stop[] | select(.matcher == "" and (has("hooks") | not))] | length' "$SETTINGS")" -eq 1 ]
+check "install keeps an entry with an empty hooks array" \
+  [ "$(jq '[.hooks.UserPromptExpansion[] | select(.hooks == [])] | length' "$SETTINGS")" -eq 1 ]
+
+# The default speed comes from the read-aloud hook, not from another hook's SPEAK_SPEED
+jq '.hooks.Stop = [{"hooks": [{"type": "command", "command": "SPEAK_SPEED=2 other-hook"}]}] + .hooks.Stop' \
+  "$SETTINGS" >"$WORK/s.json" && cat "$WORK/s.json" >"$SETTINGS"
+"$ROOT/install.sh" -y espeak-ng en-us </dev/null >"$WORK/install-speed.log" 2>&1
+check "install keeps the read-aloud speed, not another hook's" grep -q "SPEAK_SPEED=1.2 " <(stop_commands)
+check "install leaves another hook's command alone" grep -qxF "SPEAK_SPEED=2 other-hook" <(stop_commands)
+
+# Fake piper-tts: a Python package that Piper's launcher can import, with a voice downloader
+mkdir -p "$WORK/py/piper_tts"
+: >"$WORK/py/piper_tts/__init__.py"
+cat >"$WORK/py/piper_tts/download_voices.py" <<'EOF'
+import argparse, pathlib
+parser = argparse.ArgumentParser()
+parser.add_argument("voice")
+parser.add_argument("--data-dir", default=".")
+args = parser.parse_args()
+data = pathlib.Path(args.data_dir)
+data.mkdir(parents=True, exist_ok=True)
+for suffix in (".onnx", ".onnx.json"):
+    (data / (args.voice + suffix)).write_text("fake")
+EOF
+export PYTHONPATH=$WORK/py
+mkdir -p "$HOME/.local/bin"
+printf '#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n' >"$HOME/.local/bin/piper"
+chmod +x "$HOME/.local/bin/piper"
+
+"$ROOT/install.sh" -y piper en_US-test-medium --speed 1.5 </dev/null >"$WORK/install-piper.log" 2>&1
+check "install accepts a piper with an env shebang" [ $? -eq 0 ]
+check "install downloads the piper voice" [ -f "$HOME/.local/share/piper-voices/en_US-test-medium.onnx" ]
+check "install writes no speed for piper at its default" bash -c "! grep -q SPEAK_SPEED= <(jq -r '.hooks.Stop[].hooks[]?.command' '$SETTINGS' | grep speak-reply)"
+
+"$ROOT/install.sh" -y espeak-ng en-us </dev/null >"$WORK/install-from-piper.log" 2>&1
+check "install keeps piper's default speed when it switches engine" grep -q "SPEAK_SPEED=1.5 " <(stop_commands)
+
+# A launcher that starts with #!/bin/sh, with its python next to it, as in a virtual environment
+rm -f "$HOME/.local/bin/piper"
+mkdir -p "$WORK/venv/bin"
+ln -s "$(command -v python3)" "$WORK/venv/bin/python"
+# shellcheck disable=SC2016 # the launcher expands $0 itself
+printf '#!/bin/sh\nexec "$(dirname "$0")/python" -c "import sys; sys.stdin.read()"\n' >"$WORK/venv/bin/piper"
+chmod +x "$WORK/venv/bin/piper"
+PATH=$WORK/venv/bin:$PATH "$ROOT/install.sh" -y piper en_US-test-medium </dev/null >"$WORK/install-trampoline.log" 2>&1
+check "install accepts a piper launcher that starts with #!/bin/sh" [ $? -eq 0 ]
+check "install sets PIPER_BIN for a piper outside ~/.local/bin" grep -q "PIPER_BIN=$WORK/venv/bin/piper " <(stop_commands)
+unset PYTHONPATH
+
+"$ROOT/install.sh" -y espeak-ng en-us --speed 1.5 </dev/null >"$WORK/install-reset.log" 2>&1
+check "install goes back to espeak-ng for the hook tests" [ $? -eq 0 ]
 
 # --- speak-reply.sh ---
 
@@ -344,5 +414,21 @@ check "the expansion hook ignores other commands" [ -z "$OTHER" ]
 
 SPEAK_SPEED=fast speak '{"last_assistant_message":"x"}' 2>/dev/null
 check "hook rejects a speed that is not a number" [ $? -ne 0 ]
+SPEAK_SPEED=10 speak '{"last_assistant_message":"x"}' 2>/dev/null
+check "hook rejects a speed above 3, like the installer" [ $? -ne 0 ]
+OUT=$(echo hi | SPEAK_ENGINE=pipr "$HOOK" --speak 2>&1)
+check "--speak rejects an unknown engine with an error" bash -c "[ $? -ne 0 ] && grep -q 'unknown SPEAK_ENGINE' <<<'$OUT'"
+echo hi | SPEAK_SPEED=0 SPEAK_ENGINE=espeak-ng "$HOOK" --speak 2>/dev/null
+check "--speak rejects speed 0" [ $? -ne 0 ]
+
+# A runtime directory that is not private: off still turns speech off, and stop says why
+turn_on
+chmod 770 "$RUN_DIR"
+check "/read-aloud off works when the runtime directory is not private" \
+  [ "$(read_aloud off)" = "Read-aloud is off for this session." ]
+check "/read-aloud off removes the switch when the runtime directory is not private" [ ! -e "$SESSIONS_DIR/session-a" ]
+OUT=$("$HOOK" --stop 2>&1)
+check "--stop names the unsafe runtime directory" bash -c "[ $? -ne 0 ] && grep -q 'not a private directory' <<<'$OUT'"
+chmod 700 "$RUN_DIR"
 
 exit "$FAILED"

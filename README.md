@@ -61,7 +61,7 @@ Other examples:
 
 The script does these steps:
 
-1. Installs missing apt packages (`jq`, `alsa-utils`, `espeak-ng`) with `sudo apt install`.
+1. Installs missing apt packages (`jq`, `alsa-utils`, `espeak-ng`) with `sudo apt-get update` and `sudo apt-get install`. With `-y`, apt does not ask either.
 2. Installs the engine if it is not installed. For `piper` and `kokoro`, it uses uv.
 3. Downloads the voice. For `kokoro`, it also downloads the model, because the hook runs Kokoro offline.
 4. Copies or symlinks `speak-reply.sh` to `~/.claude/hooks/`, and the `/read-aloud` skill to `~/.claude/skills/read-aloud/`.
@@ -76,7 +76,7 @@ When the script needs a decision, it asks you. For example:
 - Whether to copy or symlink the files. A symlink follows changes in this directory.
 - Whether to replace a file or a hook that is already installed and different.
 
-You can run the script again to change the engine, the voice, or the speed. It skips the steps that are already done. When you do not give `--speed`, the default is the speed of the hook that is already registered. If you set `CLAUDE_CONFIG_DIR`, the script uses that directory in place of `~/.claude`.
+You can run the script again to change the engine, the voice, or the speed. It skips the steps that are already done. When you do not give `--speed`, the default is the speed of the read-aloud hook that is already registered. Without `-y`, the script needs a terminal for its questions. If you set `CLAUDE_CONFIG_DIR`, the script uses that directory in place of `~/.claude`.
 
 After the install, run `/hooks` in Claude Code to make sure that the `Stop` and `UserPromptExpansion` hooks are there. Claude Code usually loads hook changes automatically. If they are not there, restart Claude Code.
 
@@ -112,7 +112,7 @@ The installer writes these variables at the start of both hook commands in `sett
 | Variable | Default | Use |
 | --- | --- | --- |
 | `SPEAK_ENGINE` | `espeak-ng` | `espeak-ng`, `piper`, or `kokoro` |
-| `SPEAK_SPEED` | `1.5` for `piper`, `1` for the others | Speed multiplier for all engines |
+| `SPEAK_SPEED` | `1.5` for `piper`, `1` for the others | Speed multiplier for all engines, from `0.5` to `3` |
 | `ESPEAK_VOICE` | espeak-ng default | espeak-ng voice, such as `en-us+f3` |
 | `PIPER_VOICE` | `en_US-lessac-medium` | Piper voice name. The voice must be downloaded. |
 | `PIPER_DATA_DIR` | `~/.local/share/piper-voices` | Directory with the Piper voice files |
@@ -280,6 +280,8 @@ Type `/read-aloud` in Claude Code. You should see and hear "Read-aloud is on for
 - **`/read-aloud` gets an answer from Claude instead of "Read-aloud is on/off for this session":** the `UserPromptExpansion` hook is not registered or not loaded. Run `/hooks` to check, and run `install.sh` again if it is missing.
 - **Speech is on, but you hear nothing:** run the step 4 test (`--speak`) to see errors from the engine. If that is silent too, run the engine test from step 1, 2, or 3.
 - **`/read-aloud off`, `--off`, or `--stop` says that the reader lock is busy:** another read-aloud process held the lock for more than 5 seconds, so nothing changed. Run the command again. `--off` and `--stop` exit with code 1 in this case.
+- **A command says that the runtime directory is not private:** `$XDG_RUNTIME_DIR/claude-read-aloud` (or `~/.cache/claude-read-aloud`) must be a directory that you own, with no group or other write permission. Run `chmod 700` on it, or delete it. Until then, no reply is read, but `/read-aloud off` and `--off` still turn speech off.
+- **`install.sh` says "no terminal for the wizard":** run it in a terminal, or add `-y` to use the default answers.
 - **`install.sh` says that managed settings block user hooks:** ask your administrator. The hooks cannot run while `allowManagedHooksOnly` or `disableAllHooks` is set.
 - **`install.sh` cannot download a Piper voice:** check the voice name and your network, then run the script again.
 - **An unknown engine name:** the script prints `speak-reply: unknown SPEAK_ENGINE` and exits with code 1.

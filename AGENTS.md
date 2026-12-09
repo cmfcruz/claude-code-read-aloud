@@ -23,7 +23,9 @@ duplicating it.
   skill (always: speech is off by default, so the command is the only way to turn it on), and
   registers the hooks in `~/.claude/settings.json` (or
   `$CLAUDE_CONFIG_DIR/settings.json`). Every decision goes through the wizard helpers
-  (`ask_yn`, `ask_choice`, `ask_text`), so `-y` can answer it.
+  (`ask_yn`, `ask_choice`, `ask_text`), so `-y` can answer it. The helpers read the terminal
+  inside `$(...)`, where `die` cannot stop the script, so the main code opens `/dev/tty` once
+  before the first question; keep that check in front of any new question.
 - `tests/install_test.sh` tests both scripts in a temporary `HOME`.
 
 ## Commands
@@ -53,7 +55,8 @@ need the network and large downloads, so test them by hand and say so in the PR.
 ## Invariants
 
 **Hook contract.** The Stop hook reads only `session_id`, `last_assistant_message`, and
-`stop_hook_active`, and honors the last one. It returns at once: the reader runs in a new session
+`stop_hook_active`, and honors the last one; `read_fields` gets them with one `jq` call,
+NUL-separated, so the text may hold newlines. It returns at once: the reader runs in a new session
 (`setsid`), so its PID is its process group ID, and stopping a reading kills that whole group, which
 stops any engine and its player. The reader gets the text on stdin, never as an argument (arguments
 are visible to other users and limited to 128 KiB), and each Piper or Kokoro reading writes its own
@@ -87,14 +90,18 @@ deadlock with a reader that takes the lock on exit.
 **Settings.** Engine options reach the hook only as environment variables in the hook command
 (`SPEAK_ENGINE`, `SPEAK_SPEED`, and the per-engine variables). The `/read-aloud` hook command is the
 Stop hook command plus `--command`, with the matcher `^read-aloud$`. `install.sh` changes only the
-Stop and `UserPromptExpansion` handlers whose command contains `speak-reply.sh`. It keeps every
-other setting and hook, backs up `settings.json` before it writes, and writes in place so a
-symlinked settings file stays a symlink.
+Stop and `UserPromptExpansion` entries that hold a handler whose command contains `speak-reply.sh`;
+any other entry, even one without a `hooks` array or with an empty one, stays exactly as it is. The
+installer's default speed comes from the registered read-aloud Stop command, never from another
+hook. It keeps every other setting and hook, backs up `settings.json` before it writes, and writes
+in place so a symlinked settings file stays a symlink.
 
 **Speed.** `SPEAK_SPEED` is one multiplier for every engine. Each engine converts it in the hook
-(`espeak-ng` words per minute, Piper `--length-scale = 1 / speed`, Kokoro `--speed`). The default
-is 1.5 for Piper and 1 for the others. The hook and `install.sh` both hold that default, and the
-installer writes `SPEAK_SPEED` only when it differs, so keep the two defaults in step.
+(`espeak-ng` words per minute, Piper `--length-scale = 1 / speed`, Kokoro `--speed`). The range is
+0.5 to 3, checked once at the top of the hook for every mode; `install.sh` runs the same check
+through `speak-reply.sh --check`, so never copy the range into the installer. The default is 1.5 for
+Piper and 1 for the others. The hook and `install.sh` both hold that default, and the installer
+writes `SPEAK_SPEED` only when it differs, so keep the two defaults in step.
 
 **Kokoro offline.** The hook runs Kokoro with `HF_HUB_OFFLINE=1`, so `install.sh` must download
 the model and the chosen voice during install.
