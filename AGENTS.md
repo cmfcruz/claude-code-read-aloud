@@ -62,12 +62,15 @@ temporary WAV, which the reader removes when it exits or is stopped.
 **Switch.** Speech is off unless the session turned it on. A session is on when the file
 `${XDG_STATE_HOME:-~/.local/state}/claude-read-aloud/sessions/<session_id>` exists. The session ID
 becomes a path, so `session_file` accepts only `[A-Za-z0-9-]`; keep every path through it. The Stop
-hook touches the file when it speaks, and turning a session on deletes files older than 30 days.
-`/read-aloud` changes the switch inside a hook, not inside the skill: hooks run outside the Claude
-Code sandbox, but an injected skill command runs through the Bash tool, which a sandbox can stop
-from writing the switch or killing the reader. The hook then blocks the expansion, so the command
-costs no model turn. `command_args` arrive as JSON data, so never put them in a shell string. Only a
-successful change to on speaks a confirmation.
+hook checks the file early to exit fast, and checks it again under the reader lock just before it
+starts the reader; `/read-aloud off` and `--off` remove switches under the same lock, so no reading
+can start after they return. Speaking updates the file's time with `touch -c`, which never creates
+it, so a late reply cannot bring back a switch that off removed. Turning a session on deletes files
+older than 30 days. `/read-aloud` changes the switch inside a hook, not inside the skill: hooks run
+outside the Claude Code sandbox, but an injected skill command runs through the Bash tool, which a
+sandbox can stop from writing the switch or killing the reader. The hook then blocks the expansion,
+so the command costs no model turn. `command_args` arrive as JSON data, so never put them in a shell
+string. Only a successful change to on speaks a confirmation.
 
 **Readings.** One reading plays at a time, for all sessions: a new reply stops the current one.
 Runtime files live in a private directory, `${XDG_RUNTIME_DIR:-~/.cache}/claude-read-aloud` (mode

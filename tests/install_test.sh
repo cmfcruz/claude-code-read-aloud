@@ -78,6 +78,7 @@ check "install keeps other settings" \
 check "install keeps other Stop hooks" grep -qxF "notify-send done" <(stop_commands)
 check "install copies the hook script" cmp -s "$ROOT/speak-reply.sh" "$HOOK"
 check "install backs up the settings file" has_backup
+check "install shows no error for the missing reader record" bash -c "! grep -q 'No such file' '$WORK/install1.log'"
 check "install installs the /read-aloud skill" cmp -s "$ROOT/skills/read-aloud/SKILL.md" "$SKILL"
 check "install registers the /read-aloud expansion hook" \
   [ "$(expansion_hook)" = "\"SPEAK_ENGINE=espeak-ng $HOOK --command\"" ]
@@ -95,6 +96,11 @@ check "install keeps the registered speed when --speed is not given" \
   grep -q "SPEAK_SPEED=1.5" <(stop_commands)
 check "install does not rewrite a hook that is already registered" \
   grep -q "already registered" "$WORK/install3.log"
+
+jq '.hooks.UserPromptExpansion[0].matcher = "^other$"' "$SETTINGS" >"$WORK/s.json" && cat "$WORK/s.json" >"$SETTINGS"
+"$ROOT/install.sh" -y espeak-ng en-us </dev/null >"$WORK/install3b.log" 2>&1
+check "install repairs a changed /read-aloud matcher" \
+  bash -c "! grep -qF 'The hooks are already registered.' '$WORK/install3b.log' && [ \"\$(jq -r '.hooks.UserPromptExpansion[0].matcher' '$SETTINGS')\" = '^read-aloud\$' ]"
 
 "$ROOT/install.sh" -y espeak-ng --speed 5 </dev/null >"$WORK/install4.log" 2>&1
 check "install rejects a speed above 3" [ $? -ne 0 ]
@@ -263,6 +269,21 @@ check "/read-aloud off stops the reading of the session" [ ! -e "$SPOKEN" ]
 speak '{"last_assistant_message":"Should stay silent."}'
 sleep 0.5
 check "the hook stays silent after /read-aloud off" [ ! -e "$SPOKEN" ]
+
+# A Stop hook that passed its first check must not speak if the switch is removed before it
+# starts the reader. Hold the reader lock so the hook waits between the two checks.
+turn_on
+exec 7>"$RUN_DIR/reader.lock"
+flock 7
+speak '{"last_assistant_message":"Late reply."}' &
+LATE=$!
+sleep 0.5
+rm -f "$SESSIONS_DIR/session-a"
+exec 7>&-
+wait "$LATE"
+sleep 0.5
+check "a reply does not start after the switch is removed" [ ! -e "$SPOKEN" ]
+check "a late reply does not bring back a removed switch" [ ! -e "$SESSIONS_DIR/session-a" ]
 
 check "/read-aloud rejects a session ID that is not safe in a path" \
   [ "$(read_aloud_as '../../escape' on)" = "Read-aloud cannot use the ID of this session." ]

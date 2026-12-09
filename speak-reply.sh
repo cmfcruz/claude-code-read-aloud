@@ -50,7 +50,9 @@ locked() {
 # Removes the reader record if it still describes this reader
 clear_record() {
   local pid rest
-  read -r pid rest <"$PIDFILE" 2>/dev/null && [ "$pid" = "$$" ] && rm -f "$PIDFILE"
+  # A foreground reading, such as the install test, has no record
+  [ -f "$PIDFILE" ] || return 0
+  read -r pid rest 2>/dev/null <"$PIDFILE" && [ "$pid" = "$$" ] && rm -f "$PIDFILE"
 }
 
 # Detached mode: speak stdin with the chosen engine
@@ -104,13 +106,18 @@ stop_reading() {
   kill -- -"$pid" 2>/dev/null
 }
 
-# Stops the previous reading and starts one for TEXT and SESSION. Call it through locked.
+# Stops the previous reading and starts one for SESSION, TEXT, and the session's switch FILE.
+# Call it through locked.
 # setsid makes the reader a process group leader, so its PID is the group ID. The reader gets
 # the text as a here-string, not from a pipe: a writer in a pipeline would inherit the lock and
 # could block on a long reply until the reader, which takes the lock when it exits, gives up.
 # 9>&- keeps the reader itself from holding the lock while it speaks.
 launch_reader() {
   local pid started
+  # Check the switch again under the lock: /read-aloud off may have run since the first check.
+  # touch -c only updates the time, so it cannot bring back a switch that off removed.
+  [ -e "$3" ] || return 0
+  touch -c "$3"
   stop_reading
   setsid "$0" --speak <<<"$2" 9>&- >/dev/null 2>&1 &
   pid=$!
@@ -125,9 +132,21 @@ launch_reader() {
   echo "$pid ${started:-0} $1" >"$PIDFILE"
 }
 
-# Speaks TEXT for SESSION in the background
+# Speaks TEXT for SESSION in the background, if the switch FILE still exists
 start_reading() {
-  locked launch_reader "$1" "$2"
+  locked launch_reader "$1" "$2" "$3"
+}
+
+# Removes a session's switch FILE and stops its reading. Call it through locked.
+disable_session() {
+  rm -f "$1"
+  stop_reading "$2"
+}
+
+# Removes every switch and stops any reading. Call it through locked.
+disable_all() {
+  find "$SESSIONS_DIR" -type f -delete 2>/dev/null
+  stop_reading
 }
 
 # Prints the switch file of a session. Fails on an ID that is not safe in a file path.
@@ -153,8 +172,8 @@ set_session() {
       find "$SESSIONS_DIR" -type f -mtime +30 -delete 2>/dev/null
       ;;
     off)
-      rm -f "$file"
-      locked stop_reading "$session"
+      # Under the lock, so that a Stop hook cannot start a reading after this returns
+      locked disable_session "$file" "$session"
       ;;
     status) ;;
     *)
@@ -171,8 +190,7 @@ case "$1" in
     exit 0
     ;;
   --off)
-    find "$SESSIONS_DIR" -type f -delete 2>/dev/null
-    locked stop_reading
+    locked disable_all
     echo "Read-aloud is off for all sessions."
     exit 0
     ;;
@@ -190,7 +208,7 @@ case "$1" in
     # Speak the confirmation only when the command turned speech on
     if MESSAGE=$(set_session "$SESSION" "$WANT") && [ "$WANT" != status ] \
       && FILE=$(session_file "$SESSION") && [ -e "$FILE" ]; then
-      start_reading "$SESSION" "$MESSAGE"
+      start_reading "$SESSION" "$MESSAGE" "$FILE"
     fi
     jq -n --arg reason "$MESSAGE" '{decision: "block", reason: $reason}'
     exit 0
@@ -199,13 +217,11 @@ esac
 
 INPUT=$(cat)
 
-# Speech is off unless this session turned it on
+# Speech is off unless this session turned it on. start_reading checks again under the lock.
 SESSION=$(jq -r '.session_id // empty' <<<"$INPUT")
 if ! FILE=$(session_file "$SESSION") || [ ! -e "$FILE" ]; then
   exit 0
 fi
-# Keep an active session from looking stale to the 30-day cleanup
-touch "$FILE"
 
 # Loop guard: don't re-speak if a stop hook already continued the turn
 [ "$(jq -r '.stop_hook_active // false' <<<"$INPUT")" = "true" ] && exit 0
@@ -217,7 +233,8 @@ TEXT=$(jq -r '.last_assistant_message // empty' <<<"$INPUT")
 CLEAN=$(awk '/^[[:space:]]*```/ { if (!f) print "code block omitted."; f=!f; next } !f' <<<"$TEXT" \
   | sed -E 's/\[([^]]*)\]\([^)]*\)/\1/g; s/[*_#`>|]//g')
 
-# Detach so Claude Code isn't blocked while it speaks
-start_reading "$SESSION" "$CLEAN"
+# Detach so Claude Code isn't blocked while it speaks. Speaking also keeps the switch from
+# looking stale to the 30-day cleanup.
+start_reading "$SESSION" "$CLEAN" "$FILE"
 
 exit 0

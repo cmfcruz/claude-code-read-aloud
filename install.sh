@@ -298,7 +298,9 @@ register_hook() {
   done
   stop_cmd=$env$(printf '%q' "$HOOK")
   expand_cmd="$stop_cmd --command"
-  wanted=$stop_cmd$'\n'$expand_cmd
+  # One line per handler: event, matcher, and command, so a changed matcher also counts
+  wanted=$(jq -rn --arg stop "$stop_cmd" --arg expand "$expand_cmd" \
+    '"Stop: \($stop)", "UserPromptExpansion ^read-aloud$: \($expand)"' | sort)
 
   say "Registering the hooks in $SETTINGS"
   mkdir -p "$CLAUDE_DIR"
@@ -311,8 +313,11 @@ register_hook() {
       || die "$SETTINGS is not a JSON object. Fix it, then run this script again."
   fi
 
-  current=$(jq -r '(.hooks.Stop // []) + (.hooks.UserPromptExpansion // []) | .[].hooks[]?
-    | .command // empty | select(test("speak-reply\\.sh"))' <<<"$settings")
+  current=$(jq -r '(.hooks // {}) | to_entries[]
+    | select(.key == "Stop" or .key == "UserPromptExpansion") | .key as $event
+    | .value[]? | (if (.matcher // "") != "" then " \(.matcher)" else "" end) as $matcher
+    | .hooks[]? | select((.command // "") | test("speak-reply\\.sh"))
+    | "\($event)\($matcher): \(.command)"' <<<"$settings" | sort)
   if [ "$current" = "$wanted" ]; then
     echo "The hooks are already registered." >&2
     return
