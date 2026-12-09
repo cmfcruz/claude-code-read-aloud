@@ -172,9 +172,10 @@ piper_python() {
   script=$(readlink -f "$bin")
   line=$(head -1 "$script")
   case "$line" in '#!'*) read -r -a words <<<"${line#\#!}" ;; *) words=() ;; esac
+  local interpreter=${words[0]:-} argument=${words[1]:-}
   for py in \
-    "${words[0]:-}" \
-    "$([ "${words[0]##*/}" = env ] && command -v "${words[1]:-}" 2>/dev/null || true)" \
+    "$interpreter" \
+    "$([ "${interpreter##*/}" = env ] && command -v "$argument" 2>/dev/null || true)" \
     "${script%/*}/python"; do
     if [ -n "$py" ] && [ -x "$py" ] && "$py" -c 'import piper_tts' 2>/dev/null; then
       echo "$py"
@@ -195,19 +196,16 @@ load_settings() {
     || die "$SETTINGS is not a JSON object. Fix it, then run this script again."
 }
 
-# Prints the speed of the read-aloud Stop hook that is registered now: its SPEAK_SPEED, or its
-# engine's default when it has none. Prints nothing when no read-aloud hook is registered.
+# Prints the SPEAK_SPEED of the registered read-aloud Stop hook, but only when that hook uses
+# ENGINE. A speed chosen for another engine does not carry over, because the engines differ.
 registered_speed() {
-  local cmd
+  local cmd engine=espeak-ng
   cmd=$(jq -r '[.hooks.Stop[]?.hooks[]? | .command // "" | select(test("speak-reply\\.sh"))][0] // empty' \
     <<<"$SETTINGS_JSON")
-  [ -n "$cmd" ] || return 0
+  [[ "$cmd" =~ (^|[[:space:]])SPEAK_ENGINE=([^[:space:]]+) ]] && engine=${BASH_REMATCH[2]}
+  [ "$engine" = "$1" ] || return 0
   if [[ "$cmd" =~ (^|[[:space:]])SPEAK_SPEED=([0-9.]+) ]]; then
     echo "${BASH_REMATCH[2]}"
-  elif [[ "$cmd" =~ (^|[[:space:]])SPEAK_ENGINE=piper([[:space:]]|$) ]]; then
-    echo 1.5
-  else
-    echo 1
   fi
 }
 
@@ -218,8 +216,9 @@ install_espeak_ng() {
   if [ -n "$VOICE" ]; then
     espeak-ng -v "$VOICE" -w /dev/null "test" 2>/dev/null \
       || die "espeak-ng does not know the voice '$VOICE'. List voices with: espeak-ng --voices"
-    HOOK_ENV+=("ESPEAK_VOICE=$VOICE")
   fi
+  # Written even when empty, so an ESPEAK_VOICE in Claude Code's environment cannot override it
+  HOOK_ENV+=("ESPEAK_VOICE=$VOICE")
 }
 
 install_piper() {
@@ -254,8 +253,7 @@ install_piper() {
       || die "could not download '$VOICE'. Check the voice name (list: $py -m piper_tts.download_voices) and your network, then run this script again."
   fi
 
-  HOOK_ENV+=("PIPER_VOICE=$VOICE")
-  [ "$bin" = "$HOME/.local/bin/piper" ] || HOOK_ENV+=("PIPER_BIN=$bin")
+  HOOK_ENV+=("PIPER_VOICE=$VOICE" "PIPER_BIN=$bin" "PIPER_DATA_DIR=$PIPER_DATA_DIR")
 }
 
 install_kokoro() {
@@ -288,7 +286,7 @@ install_kokoro() {
   fi
   rm -f "$wav"
 
-  HOOK_ENV+=("KOKORO_VOICE=$VOICE")
+  HOOK_ENV+=("KOKORO_VOICE=$VOICE" "KOKORO_PYTHON=$py")
 }
 
 # --- Hook ---
@@ -338,7 +336,7 @@ install_files() {
 }
 
 register_hook() {
-  local env='' var stop_cmd expand_cmd current wanted settings tmp
+  local env='' var stop_cmd expand_cmd current wanted settings target tmp
   for var in "${HOOK_ENV[@]}"; do
     env+="${var%%=*}=$(printf '%q' "${var#*=}") "
   done
@@ -350,6 +348,8 @@ register_hook() {
 
   say "Registering the hooks in $SETTINGS"
   mkdir -p "$CLAUDE_DIR"
+  # Read the file again: an engine install can take minutes, and the file may have changed
+  load_settings
   settings=$SETTINGS_JSON
 
   current=$(jq -r '(.hooks // {}) | to_entries[]
@@ -367,8 +367,14 @@ register_hook() {
     ask_yn "Replace them?" y || { echo "The existing hooks were kept." >&2; return; }
   fi
 
+  # Write a new file next to the real one, then rename it over the real one, so Claude Code never
+  # reads a half-written file. Follow a symlink first, so a symlinked settings.json stays one.
+  target=$(readlink -f "$SETTINGS")
+  tmp=$(mktemp "${target%/*}/.settings.json.XXXXXX")
+  # Global, because the EXIT trap runs after this function's locals are gone
+  SETTINGS_TMP=$tmp
+  trap 'rm -f "$SETTINGS_TMP"' EXIT
   # Remove only the read-aloud handlers, then add the new ones. Other hooks stay.
-  tmp=$(mktemp)
   jq --arg stop "$stop_cmd" --arg expand "$expand_cmd" '
     def is_reader: (.command // "") | test("speak-reply\\.sh");
     # Change only entries that hold a read-aloud handler; keep every other entry as it is
@@ -392,13 +398,16 @@ register_hook() {
     die "the new settings do not contain both hooks. $SETTINGS was not changed."
   fi
 
-  if [ -f "$SETTINGS" ]; then
-    cp -p "$SETTINGS" "$SETTINGS.bak-$STAMP"
+  if [ -f "$target" ]; then
+    cp -p "$target" "$SETTINGS.bak-$STAMP"
     echo "Backup: $SETTINGS.bak-$STAMP" >&2
+    chmod --reference="$target" "$tmp"
+  else
+    # The file can hold secrets, such as tokens in env, so a new one is private
+    chmod 600 "$tmp"
   fi
-  # Write in place, so a symlinked settings file stays a symlink
-  cat "$tmp" >"$SETTINGS"
-  rm -f "$tmp"
+  mv -f "$tmp" "$target"
+  trap - EXIT
   printf 'Registered:\n%s\n' "$wanted" | sed 's/^/  /' >&2
 }
 
@@ -441,17 +450,19 @@ load_settings
 
 [ -n "$ENGINE" ] || ENGINE=$(ask_choice "Which speech engine do you want to use?" piper espeak-ng piper kokoro)
 case "$ENGINE" in
-  espeak-ng) DEFAULT_VOICE='' ENGINE_SPEED=1 ;;
-  piper) DEFAULT_VOICE=en_US-lessac-medium ENGINE_SPEED=1.5 ;;
-  kokoro) DEFAULT_VOICE=af_heart ENGINE_SPEED=1 ;;
+  espeak-ng) DEFAULT_VOICE='' ;;
+  piper) DEFAULT_VOICE=en_US-lessac-medium ;;
+  kokoro) DEFAULT_VOICE=af_heart ;;
   *) usage >&2; die "unknown engine '$ENGINE'" ;;
 esac
 if [ -z "$VOICE" ] && [ -n "$DEFAULT_VOICE" ]; then
   VOICE=$(ask_text "Which $ENGINE voice?" "$DEFAULT_VOICE")
 fi
+# The hook knows each engine's default speed; the installer does not keep its own copy
+ENGINE_SPEED=$(SPEAK_ENGINE=$ENGINE SPEAK_SPEED='' "$SRC_DIR/speak-reply.sh" --default-speed)
 if [ -z "$SPEED" ]; then
-  # Default to the speed of the read-aloud hook that is already registered
-  DEFAULT_SPEED=$(registered_speed)
+  # Default to the speed of the read-aloud hook that is already registered for this engine
+  DEFAULT_SPEED=$(registered_speed "$ENGINE")
   SPEED=$(ask_text "Speech speed (1 is normal, 1.5 is 1.5 times faster)?" "${DEFAULT_SPEED:-$ENGINE_SPEED}")
 fi
 # The hook's own check, so the installer and the hook accept the same values
@@ -466,9 +477,9 @@ case "$ENGINE" in
   piper) install_piper ;;
   kokoro) install_kokoro ;;
 esac
-HOOK_ENV=("SPEAK_ENGINE=$ENGINE" "${HOOK_ENV[@]}")
-# The hook has the same per-engine default, so write the speed only when it differs
-awk -v a="$SPEED" -v b="$ENGINE_SPEED" 'BEGIN { exit !(a == b) }' || HOOK_ENV+=("SPEAK_SPEED=$SPEED")
+# Write every setting, even a default: Claude Code passes its own environment to hooks, so an
+# exported SPEAK_SPEED or PIPER_DATA_DIR would otherwise change what the hook does
+HOOK_ENV=("SPEAK_ENGINE=$ENGINE" "${HOOK_ENV[@]}" "SPEAK_SPEED=$SPEED")
 
 install_files
 register_hook

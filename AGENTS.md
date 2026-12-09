@@ -66,14 +66,16 @@ temporary WAV, which the reader removes when it exits or is stopped.
 `${XDG_STATE_HOME:-~/.local/state}/claude-read-aloud/sessions/<session_id>` exists. The session ID
 becomes a path, so `session_file` accepts only `[A-Za-z0-9-]`; keep every path through it. The Stop
 hook checks the file early to exit fast, and checks it again under the reader lock just before it
-starts the reader; `/read-aloud off` and `--off` remove switches under the same lock, so no reading
-can start after they return. Speaking updates the file's time with `touch -c`, which never creates
-it, so a late reply cannot bring back a switch that off removed. Turning a session on deletes files
-older than 30 days. `/read-aloud` changes the switch inside a hook, not inside the skill: hooks run
-outside the Claude Code sandbox, but an injected skill command runs through the Bash tool, which a
-sandbox can stop from writing the switch or killing the reader. The hook then blocks the expansion,
-so the command costs no model turn. `command_args` arrive as JSON data, so never put them in a shell
-string. Only a successful change to on speaks a confirmation.
+starts the reader. So `/read-aloud off` and `--off` can remove switches first, without the lock, and
+then stop the current reading under the lock: no reading can start after the removal. If that stop
+fails, speech is still off, and the message says that the reply being read could not be stopped.
+Speaking updates the file's time with `touch -c`, which never creates it, so a late reply cannot
+bring back a switch that off removed. Turning a session on deletes files older than 30 days.
+`/read-aloud` changes the switch inside a hook, not inside the skill: hooks run outside the Claude
+Code sandbox, but an injected skill command runs through the Bash tool, which a sandbox can stop
+from writing the switch or killing the reader. The hook then blocks the expansion, so the command
+costs no model turn. `command_args` arrive as JSON data, so never put them in a shell string. Only a
+successful change to on speaks a confirmation.
 
 **Readings.** One reading plays at a time, for all sessions: a new reply stops the current one.
 Runtime files live in a private directory, `${XDG_RUNTIME_DIR:-~/.cache}/claude-read-aloud` (mode
@@ -88,20 +90,24 @@ and feed it with a here-string, not a pipeline, whose writer would inherit the l
 deadlock with a reader that takes the lock on exit.
 
 **Settings.** Engine options reach the hook only as environment variables in the hook command
-(`SPEAK_ENGINE`, `SPEAK_SPEED`, and the per-engine variables). The `/read-aloud` hook command is the
-Stop hook command plus `--command`, with the matcher `^read-aloud$`. `install.sh` changes only the
-Stop and `UserPromptExpansion` entries that hold a handler whose command contains `speak-reply.sh`;
-any other entry, even one without a `hooks` array or with an empty one, stays exactly as it is. The
+(`SPEAK_ENGINE`, `SPEAK_SPEED`, and the per-engine variables). The installer writes every one of
+them, defaults included, because Claude Code passes its own environment to hooks and an exported
+variable would otherwise win. The `/read-aloud` hook command is the Stop hook command plus
+`--command`, with the matcher `^read-aloud$`. `install.sh` changes only the Stop and
+`UserPromptExpansion` entries that hold a handler whose command contains `speak-reply.sh`; any other
+entry, even one without a `hooks` array or with an empty one, stays exactly as it is. The
 installer's default speed comes from the registered read-aloud Stop command, never from another
-hook. It keeps every other setting and hook, backs up `settings.json` before it writes, and writes
-in place so a symlinked settings file stays a symlink.
+hook, and only when that command uses the same engine. It keeps every other setting and hook, reads
+`settings.json` again just before it merges (an engine install can take minutes), backs it up, and
+replaces it atomically: it follows a symlink, writes a temporary file in the same directory with the
+same mode, and renames it over the target.
 
 **Speed.** `SPEAK_SPEED` is one multiplier for every engine. Each engine converts it in the hook
 (`espeak-ng` words per minute, Piper `--length-scale = 1 / speed`, Kokoro `--speed`). The range is
 0.5 to 3, checked once at the top of the hook for every mode; `install.sh` runs the same check
 through `speak-reply.sh --check`, so never copy the range into the installer. The default is 1.5 for
-Piper and 1 for the others. The hook and `install.sh` both hold that default, and the installer
-writes `SPEAK_SPEED` only when it differs, so keep the two defaults in step.
+Piper and 1 for the others. Only the hook holds that default; `install.sh` asks for it with
+`speak-reply.sh --default-speed`.
 
 **Kokoro offline.** The hook runs Kokoro with `HF_HUB_OFFLINE=1`, so `install.sh` must download
 the model and the chosen voice during install.

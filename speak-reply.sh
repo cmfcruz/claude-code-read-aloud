@@ -5,7 +5,8 @@
 # Speech is off by default. /read-aloud turns it on or off for one Claude Code session.
 # --command is the UserPromptExpansion hook for /read-aloud [on|off|status].
 # --stop stops the current reading; --off turns speech off for every session; --status counts them.
-# --check only validates SPEAK_ENGINE and SPEAK_SPEED; install.sh uses it.
+# --check only validates SPEAK_ENGINE and SPEAK_SPEED; --default-speed prints the engine's default
+# speed. install.sh uses both, so the hook is the only place that knows these rules.
 # shellcheck disable=SC2119,SC2120,SC2329 # some functions run indirectly, through locked "$@"
 
 ENGINE=${SPEAK_ENGINE:-espeak-ng}
@@ -34,6 +35,10 @@ if ! [[ "$SPEED" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v s="$SPEED" 'BEGIN { exit
   exit 1
 fi
 [ "${1:-}" = --check ] && exit 0
+if [ "${1:-}" = --default-speed ]; then
+  echo "$DEFAULT_SPEED"
+  exit 0
+fi
 
 # Prints field N of /proc/PID/stat, counted from the field after the command name
 stat_field() {
@@ -154,18 +159,6 @@ start_reading() {
   locked launch_reader "$1" "$2" "$3"
 }
 
-# Removes a session's switch FILE and stops its reading. Call it through locked.
-disable_session() {
-  rm -f "$1"
-  stop_reading "$2"
-}
-
-# Removes every switch and stops any reading. Call it through locked.
-disable_all() {
-  [ ! -d "$SESSIONS_DIR" ] || find "$SESSIONS_DIR" -type f -delete || return 1
-  stop_reading
-}
-
 # Prints the switch file of a session. Fails on an ID that is not safe in a file path.
 session_file() {
   [[ "${1:-}" =~ ^[A-Za-z0-9-]+$ ]] || return 1
@@ -189,15 +182,14 @@ set_session() {
       find "$SESSIONS_DIR" -type f -mtime +30 -delete 2>/dev/null
       ;;
     off)
-      # Under the lock, so that a Stop hook cannot start a reading after this returns
-      locked disable_session "$file" "$session"
+      # Remove the switch first. A Stop hook checks it again under the lock before it starts
+      # a reader, so no reading can start after this; then stop the one that may be playing.
+      rm -f "$file" || return 1
+      locked stop_reading "$session"
       status=$?
-      if [ "$status" -eq 2 ]; then
-        # No reading can start without the runtime directory, so removing the switch is enough
-        rm -f "$file"
-      elif [ "$status" -ne 0 ]; then
-        echo "Read-aloud could not turn off for this session, because $(lock_problem "$status")."
-        return 1
+      if [ "$status" -ne 0 ]; then
+        echo "Read-aloud is off for this session, but the reply that is being read could not be stopped, because $(lock_problem "$status")."
+        return 0
       fi
       ;;
     status) ;;
@@ -236,15 +228,15 @@ case "${1:-}" in
     exit 0
     ;;
   --off)
-    locked disable_all
-    status=$?
-    if [ "$status" -eq 2 ]; then
-      # Turn speech off anyway; only the reading in progress cannot be stopped safely
-      [ ! -d "$SESSIONS_DIR" ] || find "$SESSIONS_DIR" -type f -delete
-      echo "speak-reply: speech is off for all sessions, but the current reading could not be stopped, because $(lock_problem 2)." >&2
+    # Remove the switches first, as for /read-aloud off, then stop the reading under the lock
+    if [ -d "$SESSIONS_DIR" ] && ! find "$SESSIONS_DIR" -type f -delete; then
+      echo "speak-reply: could not remove the switches in $SESSIONS_DIR." >&2
       exit 1
-    elif [ "$status" -ne 0 ]; then
-      echo "speak-reply: could not turn read-aloud off, because $(lock_problem "$status")." >&2
+    fi
+    locked stop_reading
+    status=$?
+    if [ "$status" -ne 0 ]; then
+      echo "speak-reply: read-aloud is off for all sessions, but the reply that is being read could not be stopped, because $(lock_problem "$status")." >&2
       exit 1
     fi
     echo "Read-aloud is off for all sessions."
@@ -283,9 +275,21 @@ fi
 [ "$ACTIVE" = true ] && exit 0
 [ -n "$TEXT" ] || exit 0
 
-# Replace fenced code blocks, then strip links and markdown symbols
-CLEAN=$(awk '/^[[:space:]]*```/ { if (!f) print "code block omitted."; f=!f; next } !f' <<<"$TEXT" \
-  | sed -E 's/\[([^]]*)\]\([^)]*\)/\1/g; s/[*_#`>|]//g')
+# Replace fenced code blocks. A fence is 3 or more backticks or tildes; only the same character,
+# at least as many times and alone on its line, closes it, so a ``` line inside ```` stays code.
+CLEAN=$(awk '
+  match($0, /^[[:space:]]*(```+|~~~+)/) {
+    mark = substr($0, RSTART, RLENGTH)
+    sub(/^[[:space:]]*/, "", mark)
+    if (fence == "") { fence = mark; print "code block omitted."; next }
+    if (substr(mark, 1, 1) == substr(fence, 1, 1) && length(mark) >= length(fence) \
+        && $0 ~ /^[[:space:]]*[`~]+[[:space:]]*$/) { fence = ""; next }
+  }
+  fence == "" { print }
+' <<<"$TEXT" \
+  | sed -E 's/^[[:space:]]*(>[[:space:]]?)+//; s/^#{1,6}[[:space:]]+//; s/\[([^]]*)\]\([^)]*\)/\1/g; s/[*`]//g; s/[_|]/ /g')
+# Above: drop quote markers and heading marks at line start, keep link text, drop emphasis and
+# code marks, and read snake_case and table cells with spaces. A > or # inside a line stays.
 
 # Detach so Claude Code isn't blocked while it speaks. Speaking also keeps the switch from
 # looking stale to the 30-day cleanup.

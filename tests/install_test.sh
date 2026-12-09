@@ -73,8 +73,8 @@ EOF
 
 "$ROOT/install.sh" -y espeak-ng </dev/null >"$WORK/install1.log" 2>&1
 check "install exits 0" [ $? -eq 0 ]
-check "install registers the default espeak-ng hook" \
-  grep -qxF "SPEAK_ENGINE=espeak-ng $HOOK" <(stop_commands)
+check "install registers the default espeak-ng hook with every setting" \
+  grep -qxF "SPEAK_ENGINE=espeak-ng ESPEAK_VOICE='' SPEAK_SPEED=1 $HOOK" <(stop_commands)
 check "install keeps other settings" \
   [ "$(jq -c '.permissions.allow' "$SETTINGS")" = '["Bash(ls:*)"]' ]
 check "install keeps other Stop hooks" grep -qxF "notify-send done" <(stop_commands)
@@ -83,7 +83,7 @@ check "install backs up the settings file" has_backup
 check "install shows no error for the missing reader record" bash -c "! grep -q 'No such file' '$WORK/install1.log'"
 check "install installs the /read-aloud skill" cmp -s "$ROOT/skills/read-aloud/SKILL.md" "$SKILL"
 check "install registers the /read-aloud expansion hook" \
-  [ "$(expansion_hook)" = "\"SPEAK_ENGINE=espeak-ng $HOOK --command\"" ]
+  [ "$(expansion_hook)" = "\"SPEAK_ENGINE=espeak-ng ESPEAK_VOICE='' SPEAK_SPEED=1 $HOOK --command\"" ]
 
 "$ROOT/install.sh" -y espeak-ng en-us --speed 1.5 </dev/null >"$WORK/install2.log" 2>&1
 check "a second install replaces the hook instead of adding one" [ "$(reader_count)" -eq 1 ]
@@ -161,19 +161,42 @@ data = pathlib.Path(args.data_dir)
 data.mkdir(parents=True, exist_ok=True)
 for suffix in (".onnx", ".onnx.json"):
     (data / (args.voice + suffix)).write_text("fake")
+# Simulates a settings change while a slow engine install runs
+import json, os
+edit = os.environ.get("EDIT_SETTINGS_DURING_INSTALL")
+if edit:
+    settings = json.loads(pathlib.Path(edit).read_text())
+    settings["addedDuringInstall"] = True
+    pathlib.Path(edit).write_text(json.dumps(settings))
 EOF
 export PYTHONPATH=$WORK/py
 mkdir -p "$HOME/.local/bin"
 printf '#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n' >"$HOME/.local/bin/piper"
 chmod +x "$HOME/.local/bin/piper"
 
-"$ROOT/install.sh" -y piper en_US-test-medium --speed 1.5 </dev/null >"$WORK/install-piper.log" 2>&1
+EDIT_SETTINGS_DURING_INSTALL=$SETTINGS "$ROOT/install.sh" -y piper en_US-test-medium \
+  </dev/null >"$WORK/install-piper.log" 2>&1
 check "install accepts a piper with an env shebang" [ $? -eq 0 ]
 check "install downloads the piper voice" [ -f "$HOME/.local/share/piper-voices/en_US-test-medium.onnx" ]
-check "install writes no speed for piper at its default" bash -c "! grep -q SPEAK_SPEED= <(jq -r '.hooks.Stop[].hooks[]?.command' '$SETTINGS' | grep speak-reply)"
+check "install keeps a settings change made during the engine install" \
+  [ "$(jq '.addedDuringInstall' "$SETTINGS")" = true ]
+check "install does not carry espeak-ng's speed over to piper" grep -q "SPEAK_SPEED=1.5 " <(stop_commands)
+check "install writes every piper setting into the hook" \
+  grep -qF "PIPER_VOICE=en_US-test-medium PIPER_BIN=$HOME/.local/bin/piper PIPER_DATA_DIR=$HOME/.local/share/piper-voices SPEAK_SPEED=1.5 " <(stop_commands)
 
 "$ROOT/install.sh" -y espeak-ng en-us </dev/null >"$WORK/install-from-piper.log" 2>&1
-check "install keeps piper's default speed when it switches engine" grep -q "SPEAK_SPEED=1.5 " <(stop_commands)
+check "install does not carry piper's speed over to espeak-ng" grep -q "SPEAK_SPEED=1 " <(stop_commands)
+
+# A piper that is not a script, such as the C++ binary, is skipped without shell errors
+mv "$HOME/.local/bin/piper" "$WORK/piper-env"
+printf '\177ELF fake binary\n' >"$HOME/.local/bin/piper"
+chmod +x "$HOME/.local/bin/piper"
+mkdir -p "$WORK/envbin"
+mv "$WORK/piper-env" "$WORK/envbin/piper"
+PATH=$WORK/envbin:$PATH "$ROOT/install.sh" -y piper en_US-test-medium </dev/null >"$WORK/install-elf.log" 2>&1
+check "install skips a piper binary that is not a script" [ $? -eq 0 ]
+check "install prints no shell error for a piper binary" bash -c "! grep -q 'unbound variable' '$WORK/install-elf.log'"
+rm -f "$HOME/.local/bin/piper"
 
 # A launcher that starts with #!/bin/sh, with its python next to it, as in a virtual environment
 rm -f "$HOME/.local/bin/piper"
@@ -187,8 +210,16 @@ check "install accepts a piper launcher that starts with #!/bin/sh" [ $? -eq 0 ]
 check "install sets PIPER_BIN for a piper outside ~/.local/bin" grep -q "PIPER_BIN=$WORK/venv/bin/piper " <(stop_commands)
 unset PYTHONPATH
 
+# A symlinked settings file stays a symlink, keeps its mode, and gets no leftover temp file
+mv "$SETTINGS" "$WORK/real-settings.json"
+ln -s "$WORK/real-settings.json" "$SETTINGS"
+chmod 640 "$WORK/real-settings.json"
 "$ROOT/install.sh" -y espeak-ng en-us --speed 1.5 </dev/null >"$WORK/install-reset.log" 2>&1
 check "install goes back to espeak-ng for the hook tests" [ $? -eq 0 ]
+check "install keeps a symlinked settings file a symlink" [ -L "$SETTINGS" ]
+check "install writes through the symlink" grep -q "speak-reply" "$WORK/real-settings.json"
+check "install keeps the mode of the settings file" [ "$(stat -c %a "$WORK/real-settings.json")" = 640 ]
+check "install leaves no temporary settings file" bash -c "! compgen -G '$WORK/.settings.json.*' >/dev/null"
 
 # --- speak-reply.sh ---
 
@@ -234,6 +265,23 @@ wait_spoken
 check "hook replaces code blocks" grep -qxF "code block omitted." "$SPOKEN"
 check "hook does not speak code" bash -c "! grep -q 'rm -rf' '$SPOKEN'"
 check "hook keeps link text and drops the URL and markdown" grep -qxF "See the docs for more." "$SPOKEN"
+
+rm -f "$SPOKEN"
+# shellcheck disable=SC2016 # literal markdown backticks
+speak '{"last_assistant_message":"Set stop_hook_active when a > b.\n> Quoted.\n~~~\ntilde code\n~~~\n````md\n```bash\nrm -rf x\n```\n````\nAfter the fences."}'
+wait_spoken
+check "hook reads snake_case with spaces and keeps > inside a line" grep -qxF "Set stop hook active when a > b." "$SPOKEN"
+check "hook drops a quote marker at the start of a line" grep -qxF "Quoted." "$SPOKEN"
+check "hook does not read code in a tilde fence" bash -c "! grep -q 'tilde code' '$SPOKEN'"
+check "hook keeps a shorter fence inside a longer one as code" \
+  bash -c "! grep -q 'rm -rf' '$SPOKEN' && grep -qxF 'After the fences.' '$SPOKEN'"
+
+# The registered command sets every value, so Claude Code's environment cannot change them
+rm -f "$SPOKEN"
+STOP_CMD=$(jq -r '.hooks.Stop[].hooks[]? | .command // "" | select(test("speak-reply"))' "$SETTINGS")
+SPEAK_SPEED=2 ESPEAK_VOICE=xx bash -c "$STOP_CMD" <<<'{"session_id":"session-a","last_assistant_message":"Env."}'
+wait_spoken
+check "an exported SPEAK_SPEED does not change the registered speed" grep -q "^ARGS: -s 255 -v en-us$" "$SPOKEN"
 
 rm -f "$SPOKEN"
 SPEAK_SPEED=1.5 speak '{"last_assistant_message":"Fast."}'
@@ -402,10 +450,11 @@ STOP_STATUS=$?
 wait "$SESSION_OFF"
 exec 7>&-
 check "--off fails when the reader lock is busy" [ "$OFF_STATUS" -ne 0 ]
-check "--off does not report success when the lock is busy" bash -c "! grep -q 'is off for all sessions' '$WORK/off.out'"
+check "--off says that the reading could not be stopped" grep -q "could not be stopped, because the reader lock is busy" "$WORK/off.out"
+check "--off does not claim full success when the lock is busy" bash -c "! grep -qx 'Read-aloud is off for all sessions.' '$WORK/off.out'"
 check "--stop fails when the reader lock is busy" [ "$STOP_STATUS" -ne 0 ]
-check "/read-aloud off reports a busy lock" grep -q "could not turn off" "$WORK/session-off.out"
-check "a busy lock leaves speech on" [ -e "$SESSIONS_DIR/session-a" ]
+check "/read-aloud off reports a busy lock" grep -q "could not be stopped, because the reader lock is busy" "$WORK/session-off.out"
+check "a busy lock still turns speech off" [ ! -e "$SESSIONS_DIR/session-a" ]
 "$HOOK" --off >/dev/null
 check "--off succeeds when the lock is free" [ "$("$HOOK" --status)" = "Read-aloud is on for 0 session(s)." ]
 
@@ -425,7 +474,7 @@ check "--speak rejects speed 0" [ $? -ne 0 ]
 turn_on
 chmod 770 "$RUN_DIR"
 check "/read-aloud off works when the runtime directory is not private" \
-  [ "$(read_aloud off)" = "Read-aloud is off for this session." ]
+  grep -q "^Read-aloud is off for this session, but .* not a private directory" <(read_aloud off)
 check "/read-aloud off removes the switch when the runtime directory is not private" [ ! -e "$SESSIONS_DIR/session-a" ]
 OUT=$("$HOOK" --stop 2>&1)
 check "--stop names the unsafe runtime directory" bash -c "[ $? -ne 0 ] && grep -q 'not a private directory' <<<'$OUT'"

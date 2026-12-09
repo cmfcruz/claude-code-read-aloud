@@ -107,7 +107,7 @@ For example, add `--stop` as a custom shortcut in GNOME Settings > Keyboard, to 
 
 ## Settings
 
-The installer writes these variables at the start of both hook commands in `settings.json`. To change them, run `install.sh` again, or edit both commands in the same way.
+The installer writes all the variables for your engine at the start of both hook commands in `settings.json`, even the ones at their default values. Claude Code passes its own environment to hooks, so this keeps a variable that is exported in your shell from changing the hook. To change them, run `install.sh` again, or edit both commands in the same way.
 
 | Variable | Default | Use |
 | --- | --- | --- |
@@ -268,8 +268,8 @@ Type `/read-aloud` in Claude Code. You should see and hear "Read-aloud is on for
 - **Only the final text is spoken.** Text that Claude writes before a tool call in the same turn is not read.
 - **One reading at a time.** A new reply from any session stops the reply that is being read.
 - **The setting may not survive `/clear` or `--resume`.** The setting belongs to a session ID. If Claude Code gives the session a new ID, type `/read-aloud` again. This has not been confirmed for each case.
-- **Code is skipped.** The script says "code block omitted" in place of each fenced code block.
-- **Some words change.** The script removes `*`, `_`, `#`, `` ` ``, `>`, and `|`, so `snake_case` is read as "snakecase".
+- **Code is skipped.** The script says "code block omitted" in place of each fenced code block, with `` ``` `` or `~~~` fences.
+- **Some symbols change.** The script removes `*` and `` ` ``, and the `>` and `#` marks at the start of a line. It reads `_` and `|` as spaces, so `snake_case` is read as "snake case".
 - **Kokoro loads its model at each reply.** This takes most of its delay. The `kokoro` package release used here (0.9.4) is from April 2025, and it does not support Python 3.13 or later.
 - **Piper may send telemetry.** The ONNX Runtime library that Piper uses tried to connect to `mobile.events.data.microsoft.com` during testing.
 - **Hooks run with your user permissions.** Put only scripts that you trust in `~/.claude/hooks`.
