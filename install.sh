@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs the Claude Code read-aloud hook.
-# Usage: install.sh [-y] [--speed N] [espeak-ng|piper|kokoro] [voice]
+# Usage: install.sh [-y] [--speed N] [espeak-ng|piper] [voice]
 # Missing arguments and other decisions are asked in a wizard. -y takes the default answers.
 
 set -euo pipefail
@@ -11,8 +11,6 @@ HOOK=$CLAUDE_DIR/hooks/speak-reply.sh
 SKILL=$CLAUDE_DIR/skills/read-aloud/SKILL.md
 SETTINGS=$CLAUDE_DIR/settings.json
 PIPER_DATA_DIR=$HOME/.local/share/piper-voices
-KOKORO_DIR=$HOME/.local/share/kokoro
-STAMP=$(date +%Y%m%d-%H%M%S)
 
 ASSUME_YES=0
 ENGINE=
@@ -25,11 +23,9 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [-y] [--speed N] [ENGINE] [VOICE]
 
-ENGINE  espeak-ng, piper, or kokoro
+ENGINE  espeak-ng or piper
 VOICE   piper:     a voice name, such as en_US-amy-medium
                    (samples: https://rhasspy.github.io/piper-samples/)
-        kokoro:    a voice name, such as af_heart
-                   (list: https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md)
         espeak-ng: an espeak-ng voice, such as en-us+f3 (list: espeak-ng --voices)
 
 --speed N  Speech speed multiplier, from 0.5 to 3. For example, 1.5 is 1.5 times
@@ -194,14 +190,44 @@ load_settings() {
     elif length == 1 and (.[0] | type) == "object" then .[0]
     else error("not one JSON object") end' "$SETTINGS" 2>/dev/null) \
     || die "$SETTINGS is not a JSON object. Fix it, then run this script again."
+  # The merge expects these shapes; say which one is wrong instead of failing inside jq
+  jq -e '(.hooks // {} | type == "object")
+    and ([.hooks.Stop, .hooks.UserPromptExpansion] | all(. == null or type == "array"))' \
+    <<<"$SETTINGS_JSON" >/dev/null \
+    || die "in $SETTINGS, \"hooks\" must be an object, and hooks.Stop and hooks.UserPromptExpansion must be lists. Fix it, then run this script again."
+}
+
+# jq definitions for the read-aloud handlers. A handler is ours only if its command runs the
+# installed hook path, so a hook from another tool with a speak-reply.sh of its own stays.
+# Entries and handlers that are not objects are skipped, never read.
+# shellcheck disable=SC2016 # jq variables, not shell variables
+READER_JQ='
+  def is_reader: type == "object" and ((.command // "") | type == "string")
+    and (.command as $c | $paths | any(. as $p | $c | (endswith(" " + $p) or endswith(" " + $p + " --command")
+      or . == $p or . == ($p + " --command"))));
+  def readers($event): .hooks[$event]? // [] | .[] | objects
+    | (if (.matcher // "") != "" then " \(.matcher)" else "" end) as $matcher
+    | .hooks? // [] | .[]? | select(is_reader) | "\($event)\($matcher): \(.command)";
+'
+
+# Prints the JSON list of the spellings of the hook path that a command may use
+hook_paths() {
+  local quoted
+  quoted=$(printf '%q' "$HOOK")
+  if [[ "$HOOK" == "$HOME"/* ]]; then
+    jq -cn --arg a "$quoted" --arg b "~${HOOK#"$HOME"}" '[$a, $b]'
+  else
+    jq -cn --arg a "$quoted" '[$a]'
+  fi
 }
 
 # Prints the SPEAK_SPEED of the registered read-aloud Stop hook, but only when that hook uses
 # ENGINE. A speed chosen for another engine does not carry over, because the engines differ.
 registered_speed() {
   local cmd engine=espeak-ng
-  cmd=$(jq -r '[.hooks.Stop[]?.hooks[]? | .command // "" | select(test("speak-reply\\.sh"))][0] // empty' \
-    <<<"$SETTINGS_JSON")
+  cmd=$(jq -r --argjson paths "$(hook_paths)" "$READER_JQ"'
+    [.hooks.Stop? // [] | .[] | objects | .hooks? // [] | .[]? | select(is_reader) | .command][0] // empty' \
+    <<<"$SETTINGS_JSON") || die "could not read the hooks in $SETTINGS."
   [[ "$cmd" =~ (^|[[:space:]])SPEAK_ENGINE=([^[:space:]]+) ]] && engine=${BASH_REMATCH[2]}
   [ "$engine" = "$1" ] || return 0
   if [[ "$cmd" =~ (^|[[:space:]])SPEAK_SPEED=([0-9.]+) ]]; then
@@ -256,39 +282,6 @@ install_piper() {
   HOOK_ENV+=("PIPER_VOICE=$VOICE" "PIPER_BIN=$bin" "PIPER_DATA_DIR=$PIPER_DATA_DIR")
 }
 
-install_kokoro() {
-  local py=$KOKORO_DIR/bin/python wav
-  need_commands espeak-ng:espeak-ng aplay:alsa-utils
-
-  if [ -x "$py" ] && "$py" -c 'import kokoro' 2>/dev/null; then
-    say "Kokoro is already installed in $KOKORO_DIR"
-  else
-    echo "Kokoro is not installed. It needs about 1.6 GB of disk space, and it waits about 15 seconds or more before each reply." >&2
-    ask_yn "Install Kokoro in $KOKORO_DIR?" y || die "Kokoro is required for the kokoro engine."
-    ensure_uv
-    "$UV" venv --seed --python 3.12 "$KOKORO_DIR"
-    if command -v nvidia-smi >/dev/null 2>&1 \
-      && ask_yn "An NVIDIA GPU was found. Install the GPU build of PyTorch (several GB larger)?" n; then
-      :
-    else
-      "$UV" pip install --python "$py" torch --index-url https://download.pytorch.org/whl/cpu
-    fi
-    "$UV" pip install --python "$py" 'kokoro>=0.9.4' soundfile
-  fi
-
-  # The first run downloads the model, the voice, and a spaCy language model.
-  # The hook runs Kokoro offline, so this download must happen now.
-  say "Downloading the Kokoro model and voice $VOICE (the first time takes a few minutes)"
-  wav=$(mktemp --suffix=.wav)
-  if ! echo "Kokoro is ready." | "$py" -m kokoro --voice "$VOICE" -o "$wav" >/dev/null; then
-    rm -f "$wav"
-    die "Kokoro could not use the voice '$VOICE'. See https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md"
-  fi
-  rm -f "$wav"
-
-  HOOK_ENV+=("KOKORO_VOICE=$VOICE" "KOKORO_PYTHON=$py")
-}
-
 # --- Hook ---
 
 # Copies or symlinks SRC to DEST, as INSTALL_MODE says. MODE is the file mode for a copy.
@@ -308,8 +301,8 @@ place_file() {
   if [ -e "$dest" ] || [ -L "$dest" ]; then
     if [ -f "$dest" ] && [ ! -L "$dest" ]; then
       ask_yn "$dest exists and is different. Replace it? (A backup is kept.)" y || die "stopped. $dest was not changed."
-      cp -p "$dest" "$dest.bak-$STAMP"
-      echo "Backup: $dest.bak-$STAMP" >&2
+      cp -p "$dest" "$dest.bak"
+      echo "Backup: $dest.bak" >&2
     fi
     rm -f "$dest"
   fi
@@ -352,11 +345,8 @@ register_hook() {
   load_settings
   settings=$SETTINGS_JSON
 
-  current=$(jq -r '(.hooks // {}) | to_entries[]
-    | select(.key == "Stop" or .key == "UserPromptExpansion") | .key as $event
-    | .value[]? | (if (.matcher // "") != "" then " \(.matcher)" else "" end) as $matcher
-    | .hooks[]? | select((.command // "") | test("speak-reply\\.sh"))
-    | "\($event)\($matcher): \(.command)"' <<<"$settings" | sort)
+  current=$(jq -r --argjson paths "$(hook_paths)" "$READER_JQ"'readers("Stop"), readers("UserPromptExpansion")' \
+    <<<"$settings" | sort) || die "could not read the hooks in $SETTINGS."
   if [ "$current" = "$wanted" ]; then
     echo "The hooks are already registered." >&2
     return
@@ -375,32 +365,34 @@ register_hook() {
   SETTINGS_TMP=$tmp
   trap 'rm -f "$SETTINGS_TMP"' EXIT
   # Remove only the read-aloud handlers, then add the new ones. Other hooks stay.
-  jq --arg stop "$stop_cmd" --arg expand "$expand_cmd" '
-    def is_reader: (.command // "") | test("speak-reply\\.sh");
+  jq --arg stop "$stop_cmd" --arg expand "$expand_cmd" --argjson paths "$(hook_paths)" "$READER_JQ"'
     # Change only entries that hold a read-aloud handler; keep every other entry as it is
     def without_reader:
       [ (. // [])[]
-        | if (.hooks | type) == "array" and any(.hooks[]; is_reader)
+        | if type == "object" and (.hooks | type) == "array" and any(.hooks[]; is_reader)
           then .hooks |= map(select(is_reader | not)) | select(.hooks | length > 0)
           else . end ];
     .hooks //= {}
     | .hooks.Stop = ((.hooks.Stop | without_reader) + [ { hooks: [ { type: "command", command: $stop } ] } ])
     | .hooks.UserPromptExpansion = ((.hooks.UserPromptExpansion | without_reader)
         + [ { matcher: "^read-aloud$", hooks: [ { type: "command", command: $expand } ] } ])
-    ' <<<"$settings" >"$tmp"
+    ' <<<"$settings" >"$tmp" || die "could not merge the hooks into $SETTINGS. It was not changed."
 
   # Report success only if the new settings hold both hooks
   if ! jq -e --arg stop "$stop_cmd" --arg expand "$expand_cmd" '
-    ([.hooks.Stop[].hooks[]?.command] | index($stop) != null)
-    and ([.hooks.UserPromptExpansion[] | select(.matcher == "^read-aloud$") | .hooks[]?.command]
+    def commands: objects | .hooks? // [] | .[]? | objects | .command;
+    ([.hooks.Stop[] | commands] | index($stop) != null)
+    and ([.hooks.UserPromptExpansion[] | objects | select(.matcher == "^read-aloud$") | commands]
       | index($expand) != null)' "$tmp" >/dev/null; then
     rm -f "$tmp"
     die "the new settings do not contain both hooks. $SETTINGS was not changed."
   fi
 
   if [ -f "$target" ]; then
-    cp -p "$target" "$SETTINGS.bak-$STAMP"
-    echo "Backup: $SETTINGS.bak-$STAMP" >&2
+    # One backup, replaced on each run: settings.json can hold tokens, and old copies would keep
+    # them on disk after they are rotated
+    cp -p "$target" "$SETTINGS.bak"
+    echo "Backup: $SETTINGS.bak" >&2
     chmod --reference="$target" "$tmp"
   else
     # The file can hold secrets, such as tokens in env, so a new one is private
@@ -448,11 +440,10 @@ fi
 need_commands jq:jq setsid:util-linux
 load_settings
 
-[ -n "$ENGINE" ] || ENGINE=$(ask_choice "Which speech engine do you want to use?" piper espeak-ng piper kokoro)
+[ -n "$ENGINE" ] || ENGINE=$(ask_choice "Which speech engine do you want to use?" piper espeak-ng piper)
 case "$ENGINE" in
   espeak-ng) DEFAULT_VOICE='' ;;
   piper) DEFAULT_VOICE=en_US-lessac-medium ;;
-  kokoro) DEFAULT_VOICE=af_heart ;;
   *) usage >&2; die "unknown engine '$ENGINE'" ;;
 esac
 if [ -z "$VOICE" ] && [ -n "$DEFAULT_VOICE" ]; then
@@ -475,7 +466,6 @@ check_hook_policy
 case "$ENGINE" in
   espeak-ng) install_espeak_ng ;;
   piper) install_piper ;;
-  kokoro) install_kokoro ;;
 esac
 # Write every setting, even a default: Claude Code passes its own environment to hooks, so an
 # exported SPEAK_SPEED or PIPER_DATA_DIR would otherwise change what the hook does

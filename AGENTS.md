@@ -19,13 +19,13 @@ duplicating it.
   `--status`).
 - `skills/read-aloud/SKILL.md` defines `/read-aloud`. Its body is only a fallback: when the
   expansion hook is registered, the hook blocks the expansion and the model never sees it.
-- `install.sh` installs an engine and voice, installs the hook script and the `/read-aloud`
-  skill (always: speech is off by default, so the command is the only way to turn it on), and
-  registers the hooks in `~/.claude/settings.json` (or
-  `$CLAUDE_CONFIG_DIR/settings.json`). Every decision goes through the wizard helpers
-  (`ask_yn`, `ask_choice`, `ask_text`), so `-y` can answer it. The helpers read the terminal
-  inside `$(...)`, where `die` cannot stop the script, so the main code opens `/dev/tty` once
-  before the first question; keep that check in front of any new question.
+- `install.sh` installs an engine (espeak-ng or Piper) and a voice, installs the hook script and the
+  `/read-aloud` skill (always: speech is off by default, so the command is the only way to turn it
+  on), and registers the hooks in `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`).
+  Every decision goes through the wizard helpers (`ask_yn`, `ask_choice`, `ask_text`), so `-y` can
+  answer it. The helpers read the terminal inside `$(...)`, where `die` cannot stop the script, so
+  the main code opens `/dev/tty` once before the first question; keep that check in front of any new
+  question.
 - `tests/install_test.sh` tests both scripts in a temporary `HOME`.
 
 ## Commands
@@ -49,18 +49,21 @@ use `set -e`, because a hook must stay quiet and fail soft.
 
 The suite replaces `espeak-ng` with a stub on `PATH` that records its arguments and stdin. Use the
 stub to check what the hook would speak, not real audio. Run every `install.sh` call with
-`</dev/null`, because a stub that reads stdin hangs on an open terminal. Piper and Kokoro installs
-need the network and large downloads, so test them by hand and say so in the PR.
+`</dev/null`, because a stub that reads stdin hangs on an open terminal. A fake `piper_tts` package
+on `PYTHONPATH`, with a fake voice downloader, covers the Piper install path; real Piper and real
+audio still need a test by hand, so say so in the PR. Helpers that read `settings.json` must skip
+entries and handlers that are not objects, as the installer does.
 
 ## Invariants
 
-**Hook contract.** The Stop hook reads only `session_id`, `last_assistant_message`, and
-`stop_hook_active`, and honors the last one; `read_fields` gets them with one `jq` call,
-NUL-separated, so the text may hold newlines. It returns at once: the reader runs in a new session
-(`setsid`), so its PID is its process group ID, and stopping a reading kills that whole group, which
-stops any engine and its player. The reader gets the text on stdin, never as an argument (arguments
-are visible to other users and limited to 128 KiB), and each Piper or Kokoro reading writes its own
-temporary WAV, which the reader removes when it exits or is stopped.
+**Hook contract.** The Stop hook reads only `session_id` and `last_assistant_message`, with one `jq`
+call in `read_fields`, NUL-separated, so the text may hold newlines. It does not check
+`stop_hook_active`: it never blocks, so it cannot loop, and when another Stop hook makes Claude
+continue, the next Stop carries the final reply, which must be read. It returns at once: the reader
+runs in a new session (`setsid`), so its PID is its process group ID, and stopping a reading kills
+that whole group, which stops any engine and its player. The reader gets the text on stdin, never as
+an argument (arguments are visible to other users and limited to 128 KiB), and each Piper reading
+writes its own temporary WAV, which the reader removes when it exits or is stopped.
 
 **Switch.** Speech is off unless the session turned it on. A session is on when the file
 `${XDG_STATE_HOME:-~/.local/state}/claude-read-aloud/sessions/<session_id>` exists. The session ID
@@ -70,12 +73,13 @@ starts the reader. So `/read-aloud off` and `--off` can remove switches first, w
 then stop the current reading under the lock: no reading can start after the removal. If that stop
 fails, speech is still off, and the message says that the reply being read could not be stopped.
 Speaking updates the file's time with `touch -c`, which never creates it, so a late reply cannot
-bring back a switch that off removed. Turning a session on deletes files older than 30 days.
-`/read-aloud` changes the switch inside a hook, not inside the skill: hooks run outside the Claude
-Code sandbox, but an injected skill command runs through the Bash tool, which a sandbox can stop
-from writing the switch or killing the reader. The hook then blocks the expansion, so the command
-costs no model turn. `command_args` arrive as JSON data, so never put them in a shell string. Only a
-successful change to on speaks a confirmation.
+bring back a switch that off removed. Turning a session on deletes files older than 30 days. A
+switch can outlive its session, so `--status` reports switches, not running sessions. `/read-aloud`
+changes the switch inside a hook, not inside the skill: hooks run outside the Claude Code sandbox,
+but an injected skill command runs through the Bash tool, which a sandbox can stop from writing the
+switch or killing the reader. The hook then blocks the expansion, so the command costs no model
+turn. `command_args` arrive as JSON data, so never put them in a shell string. Only a successful
+change to on speaks a confirmation.
 
 **Readings.** One reading plays at a time, for all sessions: a new reply stops the current one.
 Runtime files live in a private directory, `${XDG_RUNTIME_DIR:-~/.cache}/claude-read-aloud` (mode
@@ -94,23 +98,23 @@ deadlock with a reader that takes the lock on exit.
 them, defaults included, because Claude Code passes its own environment to hooks and an exported
 variable would otherwise win. The `/read-aloud` hook command is the Stop hook command plus
 `--command`, with the matcher `^read-aloud$`. `install.sh` changes only the Stop and
-`UserPromptExpansion` entries that hold a handler whose command contains `speak-reply.sh`; any other
-entry, even one without a `hooks` array or with an empty one, stays exactly as it is. The
-installer's default speed comes from the registered read-aloud Stop command, never from another
-hook, and only when that command uses the same engine. It keeps every other setting and hook, reads
-`settings.json` again just before it merges (an engine install can take minutes), backs it up, and
-replaces it atomically: it follows a symlink, writes a temporary file in the same directory with the
-same mode, and renames it over the target.
+`UserPromptExpansion` entries that hold one of its own handlers: a command that runs the installed
+hook path, written as the installer writes it or with `~/` (as in the README's manual setup),
+optionally followed by `--command`. A basename match is not enough, because other tools can have a
+`speak-reply.sh` too; any other entry, even one without a `hooks` array or with an empty one, stays
+exactly as it is. The installer's default speed comes from the registered read-aloud Stop command,
+never from another hook, and only when that command uses the same engine. It keeps every other
+setting and hook, reads `settings.json` again just before it merges (an engine install can take
+minutes), keeps one backup, `settings.json.bak`, replaced on each run so old copies of tokens do not
+pile up, and replaces the file atomically: it follows a symlink, writes a temporary file in the same
+directory with the same mode, and renames it over the target.
 
 **Speed.** `SPEAK_SPEED` is one multiplier for every engine. Each engine converts it in the hook
-(`espeak-ng` words per minute, Piper `--length-scale = 1 / speed`, Kokoro `--speed`). The range is
-0.5 to 3, checked once at the top of the hook for every mode; `install.sh` runs the same check
-through `speak-reply.sh --check`, so never copy the range into the installer. The default is 1.5 for
-Piper and 1 for the others. Only the hook holds that default; `install.sh` asks for it with
-`speak-reply.sh --default-speed`.
-
-**Kokoro offline.** The hook runs Kokoro with `HF_HUB_OFFLINE=1`, so `install.sh` must download
-the model and the chosen voice during install.
+(`espeak-ng` words per minute, Piper `--length-scale = 1 / speed`). The range is 0.5 to 3, checked
+once at the top of the hook for every mode; `install.sh` runs the same check through `speak-reply.sh
+--check`, so never copy the range into the installer. The default is 1.5 for Piper and 1 for
+espeak-ng. Only the hook holds that default; `install.sh` asks for it with `speak-reply.sh
+--default-speed`.
 
 **Piper detection.** A `piper` command counts only if its Python can import `piper_tts`. This
 rejects the unrelated Ubuntu `piper` package, a gaming mouse tool.

@@ -46,11 +46,12 @@ check() {
   fi
 }
 
-stop_commands() { jq -r '.hooks.Stop[].hooks[]?.command' "$SETTINGS"; }
-expansion_hook() { jq -c '.hooks.UserPromptExpansion[]? | select(.matcher == "^read-aloud$") | .hooks[]?.command' "$SETTINGS"; }
+stop_commands() { jq -r '.hooks.Stop[] | objects | .hooks? // [] | .[] | objects | .command' "$SETTINGS"; }
+expansion_hook() { jq -c '.hooks.UserPromptExpansion[]? | select(.matcher == "^read-aloud$") | .hooks? // [] | .[] | objects | .command' "$SETTINGS"; }
 # shellcheck disable=SC2329 # called through check
-has_backup() { compgen -G "$SETTINGS.bak-*" >/dev/null; }
-reader_count() { jq '[.hooks.Stop[].hooks[]? | select((.command // "") | test("speak-reply"))] | length' "$SETTINGS"; }
+has_backup() { [ -f "$SETTINGS.bak" ]; }
+switches_on() { "$HOOK" --status | grep -o 'on: [0-9]*' | cut -d' ' -f2; }
+reader_count() { jq '[.hooks.Stop[] | objects | .hooks? // [] | .[] | objects | select((.command // "") | test("speak-reply"))] | length' "$SETTINGS"; }
 
 # Waits for the detached reader to write the spoken text
 wait_spoken() {
@@ -108,6 +109,29 @@ check "install repairs a changed /read-aloud matcher" \
 check "install rejects a speed above 3" [ $? -ne 0 ]
 "$ROOT/install.sh" -y nope </dev/null >"$WORK/install5.log" 2>&1
 check "install rejects an unknown engine" [ $? -ne 0 ]
+"$ROOT/install.sh" -y kokoro </dev/null >"$WORK/install-kokoro.log" 2>&1
+check "install no longer offers kokoro" [ $? -ne 0 ]
+check "install keeps one settings backup, not one per run" \
+  bash -c "[ -f '$SETTINGS.bak' ] && ! compgen -G '$SETTINGS.bak-*' >/dev/null"
+
+# A hook from another tool with its own speak-reply.sh is not ours, and stays
+jq '.hooks.Stop += [{"hooks": [{"type": "command", "command": "SPEAK_SPEED=3 /opt/other/speak-reply.sh"}]}]' \
+  "$SETTINGS" >"$WORK/s.json" && cat "$WORK/s.json" >"$SETTINGS"
+"$ROOT/install.sh" -y espeak-ng en-us </dev/null >"$WORK/install-other.log" 2>&1
+check "install keeps another tool's speak-reply.sh hook" grep -qxF "SPEAK_SPEED=3 /opt/other/speak-reply.sh" <(stop_commands)
+check "install does not take its speed from another tool's hook" bash -c "! grep -q 'SPEAK_SPEED=3 .*$HOOK' <(jq -r '.hooks.Stop[] | objects | .hooks? // [] | .[] | objects | .command' '$SETTINGS')"
+
+# A handler that is a plain string is skipped, and a hooks list of the wrong type is explained
+jq '.hooks.Stop += [{"hooks": ["echo hi"]}]' "$SETTINGS" >"$WORK/s.json" && cat "$WORK/s.json" >"$SETTINGS"
+"$ROOT/install.sh" -y espeak-ng en-us --speed 1.1 </dev/null >"$WORK/install-string.log" 2>&1
+check "install accepts a handler that is a plain string" [ $? -eq 0 ]
+check "install keeps a handler that is a plain string" \
+  [ "$(jq '[.hooks.Stop[] | select(.hooks == ["echo hi"])] | length' "$SETTINGS")" -eq 1 ]
+cp "$SETTINGS" "$WORK/settings.good"
+jq '.hooks.Stop = {}' "$WORK/settings.good" >"$SETTINGS"
+"$ROOT/install.sh" -y espeak-ng en-us </dev/null >"$WORK/install-shape.log" 2>&1
+check "install explains hooks of the wrong shape" grep -q "must be lists" "$WORK/install-shape.log"
+cp "$WORK/settings.good" "$SETTINGS"
 
 cp "$SETTINGS" "$WORK/settings.saved"
 : >"$SETTINGS"
@@ -255,6 +279,7 @@ check "/read-aloud on speaks a confirmation" grep -qxF "Read-aloud is on for thi
 check "/read-aloud status reports the state" [ "$(read_aloud " status ")" = "Read-aloud is on for this session." ]
 rm -f "$SPOKEN"
 check "/read-aloud blocks an unknown argument with usage" grep -q "^Usage: /read-aloud" <(read_aloud "loud")
+check "/read-aloud accepts arguments in any case" [ "$(read_aloud "STATUS")" = "Read-aloud is on for this session." ]
 sleep 0.5
 check "/read-aloud does not speak the usage message" [ ! -e "$SPOKEN" ]
 
@@ -276,9 +301,15 @@ check "hook does not read code in a tilde fence" bash -c "! grep -q 'tilde code'
 check "hook keeps a shorter fence inside a longer one as code" \
   bash -c "! grep -q 'rm -rf' '$SPOKEN' && grep -qxF 'After the fences.' '$SPOKEN'"
 
+rm -f "$SPOKEN"
+# shellcheck disable=SC2016 # literal markdown backticks
+speak '{"last_assistant_message":"```js```\nThe rest is read."}'
+wait_spoken
+check "hook reads past a one-line code span that starts like a fence" grep -qxF "The rest is read." "$SPOKEN"
+
 # The registered command sets every value, so Claude Code's environment cannot change them
 rm -f "$SPOKEN"
-STOP_CMD=$(jq -r '.hooks.Stop[].hooks[]? | .command // "" | select(test("speak-reply"))' "$SETTINGS")
+STOP_CMD=$(jq -r '.hooks.Stop[] | objects | .hooks? // [] | .[] | objects | .command // "" | select(test("speak-reply"))' "$SETTINGS")
 SPEAK_SPEED=2 ESPEAK_VOICE=xx bash -c "$STOP_CMD" <<<'{"session_id":"session-a","last_assistant_message":"Env."}'
 wait_spoken
 check "an exported SPEAK_SPEED does not change the registered speed" grep -q "^ARGS: -s 255 -v en-us$" "$SPOKEN"
@@ -310,6 +341,7 @@ rm -f "$SPOKEN"
 SPEAK_SPEED=1 piper_speak
 wait_spoken
 check "piper uses SPEAK_SPEED when it is set" grep -q -- "--length-scale 1.000$" "$SPOKEN"
+check "piper gets the full path of the voice model" grep -qF -- "-m $HOME/.local/share/piper-voices/en_US-lessac-medium.onnx " "$SPOKEN"
 sleep 0.5
 check "a finished reading leaves no audio file" bash -c "! compgen -G '$RUN_DIR/*.wav' >/dev/null"
 
@@ -331,9 +363,9 @@ check "a stopped reading leaves no audio file" bash -c "! compgen -G '$RUN_DIR/*
 check "a stopped reading removes its record" [ ! -e "$RUN_DIR/reader.pid" ]
 
 rm -f "$SPOKEN"
-speak '{"last_assistant_message":"Loop.","stop_hook_active":true}'
-sleep 0.5
-check "hook stays silent when a stop hook already continued the turn" [ ! -e "$SPOKEN" ]
+speak '{"last_assistant_message":"Final answer.","stop_hook_active":true}'
+wait_spoken
+check "hook reads the final reply after another Stop hook continued the turn" grep -qxF "Final answer." "$SPOKEN"
 
 rm -f "$SPOKEN"
 STUB_SLEEP=3 speak '{"last_assistant_message":"First reply."}'
@@ -415,7 +447,8 @@ sleep 0.5
 # --- Shell commands ---
 
 turn_on
-check "--status counts the sessions with speech on" [ "$("$HOOK" --status)" = "Read-aloud is on for 2 session(s)." ]
+check "--status counts the switches that are on" [ "$(switches_on)" = 2 ]
+check "--status says that a switch can outlive its session" grep -q "session that has ended" <("$HOOK" --status)
 
 STUB_SLEEP=3 speak '{"last_assistant_message":"Long reply."}'
 sleep 0.5
@@ -429,7 +462,7 @@ sleep 0.5
 "$HOOK" --off >/dev/null
 sleep 3
 check "--off stops the reading in progress" [ ! -e "$SPOKEN" ]
-check "--off turns speech off for every session" [ "$("$HOOK" --status)" = "Read-aloud is on for 0 session(s)." ]
+check "--off turns speech off for every session" [ "$(switches_on)" = 0 ]
 
 # Commands that cannot take the reader lock must fail and leave the state as it is.
 # The lock times out after 5 seconds, so all three run during one hold.
@@ -456,7 +489,7 @@ check "--stop fails when the reader lock is busy" [ "$STOP_STATUS" -ne 0 ]
 check "/read-aloud off reports a busy lock" grep -q "could not be stopped, because the reader lock is busy" "$WORK/session-off.out"
 check "a busy lock still turns speech off" [ ! -e "$SESSIONS_DIR/session-a" ]
 "$HOOK" --off >/dev/null
-check "--off succeeds when the lock is free" [ "$("$HOOK" --status)" = "Read-aloud is on for 0 session(s)." ]
+check "--off succeeds when the lock is free" [ "$(switches_on)" = 0 ]
 
 OTHER=$(jq -n '{command_name: "deploy", command_args: ""}' | "$HOOK" --command)
 check "the expansion hook ignores other commands" [ -z "$OTHER" ]
@@ -479,5 +512,11 @@ check "/read-aloud off removes the switch when the runtime directory is not priv
 OUT=$("$HOOK" --stop 2>&1)
 check "--stop names the unsafe runtime directory" bash -c "[ $? -ne 0 ] && grep -q 'not a private directory' <<<'$OUT'"
 chmod 700 "$RUN_DIR"
+
+# A state directory that is not writable: /read-aloud on says why instead of showing nothing
+chmod 555 "$SESSIONS_DIR"
+check "/read-aloud on explains a state directory that is not writable" \
+  grep -q "could not turn on for this session, because .* is not writable" <(read_aloud_as session-z on)
+chmod 755 "$SESSIONS_DIR"
 
 exit "$FAILED"

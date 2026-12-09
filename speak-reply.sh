@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reads Claude Code's last assistant reply aloud.
-# Pick the speech engine with SPEAK_ENGINE: espeak-ng (default), piper, or kokoro.
+# Pick the speech engine with SPEAK_ENGINE: espeak-ng (default) or piper.
 # SPEAK_SPEED is a speed multiplier from 0.5 to 3 (default: 1.5 for piper, 1 for others).
 # Speech is off by default. /read-aloud turns it on or off for one Claude Code session.
 # --command is the UserPromptExpansion hook for /read-aloud [on|off|status].
@@ -17,8 +17,6 @@ ESPEAK_VOICE=${ESPEAK_VOICE:-}
 PIPER_BIN=${PIPER_BIN:-$HOME/.local/bin/piper}
 PIPER_DATA_DIR=${PIPER_DATA_DIR:-$HOME/.local/share/piper-voices}
 PIPER_VOICE=${PIPER_VOICE:-en_US-lessac-medium}
-KOKORO_PYTHON=${KOKORO_PYTHON:-$HOME/.local/share/kokoro/bin/python}
-KOKORO_VOICE=${KOKORO_VOICE:-af_heart}
 # Private per-user directory for the reader record, its lock, and the audio of each reading
 RUN_DIR=${XDG_RUNTIME_DIR:-$HOME/.cache}/claude-read-aloud
 PIDFILE=$RUN_DIR/reader.pid
@@ -27,7 +25,7 @@ SESSIONS_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/claude-read-aloud/sessions
 
 # Every mode checks the settings first, so a mistake shows up as an error, not as silence
 case "$ENGINE" in
-  espeak-ng | piper | kokoro) ;;
+  espeak-ng | piper) ;;
   *) echo "speak-reply: unknown SPEAK_ENGINE '$ENGINE'" >&2; exit 1 ;;
 esac
 if ! [[ "$SPEED" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v s="$SPEED" 'BEGIN { exit !(s >= 0.5 && s <= 3) }'; then
@@ -99,18 +97,15 @@ if [ "${1:-}" = --speak ]; then
       ;;
     piper)
       WAV=$(mktemp "$RUN_DIR/reading-XXXXXX.wav") || exit 1
-      # Piper sets phoneme length, so a faster speed is a smaller length scale
-      # The text goes in on stdin: an argument is visible to other users and has a size limit
-      "$PIPER_BIN" --data-dir "$PIPER_DATA_DIR" -m "$PIPER_VOICE" -f "$WAV" \
+      # Piper sets phoneme length, so a faster speed is a smaller length scale.
+      # The text goes in on stdin: an argument is visible to other users and has a size limit.
+      # The model is a full path: Piper would look for a bare voice name in the working
+      # directory, which is the user's project, before it looks in the data directory.
+      "$PIPER_BIN" --data-dir "$PIPER_DATA_DIR" -m "$PIPER_DATA_DIR/$PIPER_VOICE.onnx" -f "$WAV" \
         --length-scale "$(awk -v s="$SPEED" 'BEGIN { printf "%.3f", 1 / s }')" || exit 1
       ;;
-    kokoro)
-      WAV=$(mktemp "$RUN_DIR/reading-XXXXXX.wav") || exit 1
-      # Offline: the model is already in the Hugging Face cache from setup
-      HF_HUB_OFFLINE=1 "$KOKORO_PYTHON" -m kokoro --voice "$KOKORO_VOICE" --speed "$SPEED" -o "$WAV" || exit 1
-      ;;
   esac
-  # Piper and Kokoro write a WAV file first; play it
+  # Piper writes a WAV file first; play it
   [ -z "$WAV" ] || aplay -q "$WAV"
   exit
 fi
@@ -177,14 +172,20 @@ set_session() {
   fi
   case "$want" in
     on)
-      mkdir -p "$SESSIONS_DIR" && touch "$file" || return 1
+      if ! { mkdir -p "$SESSIONS_DIR" && touch "$file"; } 2>/dev/null; then
+        echo "Read-aloud could not turn on for this session, because $SESSIONS_DIR is not writable."
+        return 1
+      fi
       # Forget sessions that have not spoken for 30 days
       find "$SESSIONS_DIR" -type f -mtime +30 -delete 2>/dev/null
       ;;
     off)
       # Remove the switch first. A Stop hook checks it again under the lock before it starts
       # a reader, so no reading can start after this; then stop the one that may be playing.
-      rm -f "$file" || return 1
+      if ! rm -f "$file" 2>/dev/null; then
+        echo "Read-aloud could not turn off for this session, because $SESSIONS_DIR is not writable."
+        return 1
+      fi
       locked stop_reading "$session"
       status=$?
       if [ "$status" -ne 0 ]; then
@@ -243,14 +244,16 @@ case "${1:-}" in
     exit 0
     ;;
   --status)
-    echo "Read-aloud is on for $(find "$SESSIONS_DIR" -type f 2>/dev/null | wc -l) session(s)."
+    # A switch stays until /read-aloud off, --off, or 30 days without speech, so it can outlive
+    # its session; say so instead of claiming that many sessions are running
+    echo "Read-aloud switches that are on: $(find "$SESSIONS_DIR" -type f 2>/dev/null | wc -l). A switch can belong to a session that has ended; --off clears them all."
     exit 0
     ;;
   --command)
     # /read-aloud: change the switch here, then block the expansion so no model turn runs
     read_fields COMMAND_NAME '.command_name // ""' SESSION '.session_id // ""' ARGS '.command_args // ""'
     [ "$COMMAND_NAME" = read-aloud ] || exit 0
-    ARGS=$(tr -d '[:space:]' <<<"$ARGS")
+    ARGS=$(tr -d '[:space:]' <<<"$ARGS" | tr '[:upper:]' '[:lower:]')
     WANT=${ARGS:-toggle}
     # Speak the confirmation only when the command turned speech on
     # shellcheck disable=SC2153 # read_fields assigns SESSION
@@ -263,24 +266,27 @@ case "${1:-}" in
     ;;
 esac
 
-read_fields SESSION '.session_id // ""' ACTIVE '.stop_hook_active // false | tostring' \
-  TEXT '.last_assistant_message // ""'
+# No stop_hook_active check: this hook never blocks, so it cannot cause a loop. When another
+# Stop hook makes Claude continue, the next Stop has the final reply, which must be read.
+read_fields SESSION '.session_id // ""' TEXT '.last_assistant_message // ""'
 
 # Speech is off unless this session turned it on. start_reading checks again under the lock.
 if ! FILE=$(session_file "$SESSION") || [ ! -e "$FILE" ]; then
   exit 0
 fi
 
-# Loop guard: don't re-speak if a stop hook already continued the turn
-[ "$ACTIVE" = true ] && exit 0
 [ -n "$TEXT" ] || exit 0
 
 # Replace fenced code blocks. A fence is 3 or more backticks or tildes; only the same character,
 # at least as many times and alone on its line, closes it, so a ``` line inside ```` stays code.
+# A backtick opener with another backtick later on the line, such as ```js```, is inline code,
+# not a fence (as in CommonMark); treating it as one would silence the rest of the reply.
 CLEAN=$(awk '
   match($0, /^[[:space:]]*(```+|~~~+)/) {
     mark = substr($0, RSTART, RLENGTH)
+    rest = substr($0, RSTART + RLENGTH)
     sub(/^[[:space:]]*/, "", mark)
+    if (fence == "" && substr(mark, 1, 1) == "`" && rest ~ /`/) { print; next }
     if (fence == "") { fence = mark; print "code block omitted."; next }
     if (substr(mark, 1, 1) == substr(fence, 1, 1) && length(mark) >= length(fence) \
         && $0 ~ /^[[:space:]]*[`~]+[[:space:]]*$/) { fence = ""; next }
