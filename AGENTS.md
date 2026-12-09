@@ -1,0 +1,101 @@
+# Repository Guidelines
+
+This file is guidance for people and agents working on claude-code-read-aloud. It holds what the
+code cannot say on its own: invariants, conventions, and deliberate oddities. If it stops matching
+the code, decide which one is right and fix the other in the same change.
+
+## Documentation Ownership
+
+Keep the README user-oriented: what the hook does, engines, installation, settings, limits, and
+troubleshooting. Put contribution material here and link to it from the README instead of
+duplicating it.
+
+## Layout
+
+- `speak-reply.sh` is the Claude Code Stop hook. It reads the hook JSON on stdin, cleans
+  `last_assistant_message` for speech, and re-runs itself detached with `--speak` to drive the
+  engine. All engine-specific code lives in its `--speak` branch. The same script is the
+  `UserPromptExpansion` hook for `/read-aloud` (`--command`) and a small CLI (`--stop`, `--off`,
+  `--status`).
+- `skills/read-aloud/SKILL.md` defines `/read-aloud`. Its body is only a fallback: when the
+  expansion hook is registered, the hook blocks the expansion and the model never sees it.
+- `install.sh` installs an engine and voice, installs the hook script and the `/read-aloud`
+  skill (always: speech is off by default, so the command is the only way to turn it on), and
+  registers the hooks in `~/.claude/settings.json` (or
+  `$CLAUDE_CONFIG_DIR/settings.json`). Every decision goes through the wizard helpers
+  (`ask_yn`, `ask_choice`, `ask_text`), so `-y` can answer it.
+- `tests/install_test.sh` tests both scripts in a temporary `HOME`.
+
+## Commands
+
+There is no build step. From the repository root:
+
+- `tests/install_test.sh` runs the suite. It needs `jq` and `setsid`, but no audio device,
+  network, or `sudo`.
+- `shellcheck install.sh speak-reply.sh tests/*.sh` lints the scripts.
+- `pre-commit install` enables the local hygiene and ShellCheck hooks.
+
+## Style
+
+Bash with `#!/usr/bin/env bash`, two-space indentation, and `snake_case` functions. Uppercase is
+for script-level settings and constants. Keep comments to one line unless they explain why the
+code protects a contract. `install.sh` runs under `set -euo pipefail`: a pipeline that may match
+nothing, such as `grep`, needs `|| true`, or the script exits silently. `speak-reply.sh` does not
+use `set -e`, because a hook must stay quiet and fail soft.
+
+## Testing
+
+The suite replaces `espeak-ng` with a stub on `PATH` that records its arguments and stdin. Use the
+stub to check what the hook would speak, not real audio. Run every `install.sh` call with
+`</dev/null`, because a stub that reads stdin hangs on an open terminal. Piper and Kokoro installs
+need the network and large downloads, so test them by hand and say so in the PR.
+
+## Invariants
+
+**Hook contract.** The Stop hook reads only `session_id`, `last_assistant_message`, and
+`stop_hook_active`, and honors the last one. It returns at once: speech runs in a new session
+(`setsid`), so its PID is the process group ID in `claude-speak-reply.pid`. A new reply kills that
+whole group, which stops any engine and its player. Keep that file and the detach in step when you
+add an engine.
+
+**Switch.** Speech is off unless the session turned it on. A session is on when the file
+`${XDG_STATE_HOME:-~/.local/state}/claude-read-aloud/sessions/<session_id>` exists. The session ID
+becomes a path, so `session_file` accepts only `[A-Za-z0-9-]`; keep every path through it. The Stop
+hook touches the file when it speaks, and turning a session on deletes files older than 30 days.
+`/read-aloud` changes the switch inside a hook, not inside the skill: hooks run outside the Claude
+Code sandbox, but an injected skill command runs through the Bash tool, which a sandbox can stop
+from writing the switch or killing the reader. The hook then blocks the expansion, so the command
+costs no model turn. `command_args` arrive as JSON data, so never put them in a shell string. Only a
+successful change to on speaks a confirmation.
+
+**Readings.** One reading plays at a time, for all sessions: a new reply stops the current one. The
+PID file holds the reader's PID (its process group ID) and the session that started it, so
+`/read-aloud off` stops only a reading from its own session, while `--stop` and `--off` stop any.
+
+**Settings.** Engine options reach the hook only as environment variables in the hook command
+(`SPEAK_ENGINE`, `SPEAK_SPEED`, and the per-engine variables). The `/read-aloud` hook command is the
+Stop hook command plus `--command`, with the matcher `^read-aloud$`. `install.sh` changes only the
+Stop and `UserPromptExpansion` handlers whose command contains `speak-reply.sh`. It keeps every
+other setting and hook, backs up `settings.json` before it writes, and writes in place so a
+symlinked settings file stays a symlink.
+
+**Speed.** `SPEAK_SPEED` is one multiplier for every engine. Each engine converts it in the hook
+(`espeak-ng` words per minute, Piper `--length-scale = 1 / speed`, Kokoro `--speed`). The default
+is 1.5 for Piper and 1 for the others. The hook and `install.sh` both hold that default, and the
+installer writes `SPEAK_SPEED` only when it differs, so keep the two defaults in step.
+
+**Kokoro offline.** The hook runs Kokoro with `HF_HUB_OFFLINE=1`, so `install.sh` must download
+the model and the chosen voice during install.
+
+**Piper detection.** A `piper` command counts only if its Python can import `piper_tts`. This
+rejects the unrelated Ubuntu `piper` package, a gaming mouse tool.
+
+## Commits & Pull Requests
+
+Use Conventional Commit subjects (`feat: add ...`, `fix: handle ...`, `docs: clarify ...`);
+`feat!:` or a `BREAKING CHANGE:` footer for incompatible changes. Target `main` with a concise
+problem/solution description and verification commands. Keep PRs scoped, with tests and
+ShellCheck passing.
+
+Release Please automates versioning: merging `feat:` or `fix:` to `main` opens a release PR that
+bumps `version.txt` and the changelog; merging that PR tags and releases.

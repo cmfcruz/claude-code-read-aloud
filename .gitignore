@@ -1,0 +1,7 @@
+# Empty placeholders that the Claude Code sandbox creates for the paths it protects
+.claude/
+.mcp.json
+
+# Scratch space for manual testing
+tmp/
+*.wav
