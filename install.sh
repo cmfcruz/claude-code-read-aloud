@@ -292,7 +292,7 @@ install_files() {
 }
 
 register_hook() {
-  local env='' var stop_cmd expand_cmd current wanted tmp
+  local env='' var stop_cmd expand_cmd current wanted settings tmp
   for var in "${HOOK_ENV[@]}"; do
     env+="${var%%=*}=$(printf '%q' "${var#*=}") "
   done
@@ -302,11 +302,17 @@ register_hook() {
 
   say "Registering the hooks in $SETTINGS"
   mkdir -p "$CLAUDE_DIR"
-  [ -f "$SETTINGS" ] || echo '{}' >"$SETTINGS"
-  jq empty "$SETTINGS" 2>/dev/null || die "$SETTINGS is not valid JSON. Fix it, then run this script again."
+  # A missing or empty file counts as no settings. Anything else must be one JSON object.
+  settings='{}'
+  if [ -f "$SETTINGS" ]; then
+    settings=$(jq -s 'if length == 0 then {}
+      elif length == 1 and (.[0] | type) == "object" then .[0]
+      else error("not one JSON object") end' "$SETTINGS" 2>/dev/null) \
+      || die "$SETTINGS is not a JSON object. Fix it, then run this script again."
+  fi
 
   current=$(jq -r '(.hooks.Stop // []) + (.hooks.UserPromptExpansion // []) | .[].hooks[]?
-    | .command // empty | select(test("speak-reply\\.sh"))' "$SETTINGS")
+    | .command // empty | select(test("speak-reply\\.sh"))' <<<"$settings")
   if [ "$current" = "$wanted" ]; then
     echo "The hooks are already registered." >&2
     return
@@ -328,14 +334,25 @@ register_hook() {
     | .hooks.Stop = ((.hooks.Stop | without_reader) + [ { hooks: [ { type: "command", command: $stop } ] } ])
     | .hooks.UserPromptExpansion = ((.hooks.UserPromptExpansion | without_reader)
         + [ { matcher: "^read-aloud$", hooks: [ { type: "command", command: $expand } ] } ])
-    ' "$SETTINGS" >"$tmp"
+    ' <<<"$settings" >"$tmp"
 
-  cp -p "$SETTINGS" "$SETTINGS.bak-$STAMP"
+  # Report success only if the new settings hold both hooks
+  if ! jq -e --arg stop "$stop_cmd" --arg expand "$expand_cmd" '
+    ([.hooks.Stop[].hooks[].command] | index($stop) != null)
+    and ([.hooks.UserPromptExpansion[] | select(.matcher == "^read-aloud$") | .hooks[].command]
+      | index($expand) != null)' "$tmp" >/dev/null; then
+    rm -f "$tmp"
+    die "the new settings do not contain both hooks. $SETTINGS was not changed."
+  fi
+
+  if [ -f "$SETTINGS" ]; then
+    cp -p "$SETTINGS" "$SETTINGS.bak-$STAMP"
+    echo "Backup: $SETTINGS.bak-$STAMP" >&2
+  fi
   # Write in place, so a symlinked settings file stays a symlink
   cat "$tmp" >"$SETTINGS"
   rm -f "$tmp"
   printf 'Registered:\n%s\n' "$wanted" | sed 's/^/  /' >&2
-  echo "Backup: $SETTINGS.bak-$STAMP" >&2
 }
 
 test_hook() {

@@ -5,6 +5,7 @@
 # Speech is off by default. /read-aloud turns it on or off for one Claude Code session.
 # --command is the UserPromptExpansion hook for /read-aloud [on|off|status].
 # --stop stops the current reading; --off turns speech off for every session; --status counts them.
+# shellcheck disable=SC2119,SC2120,SC2329 # some functions run indirectly, through locked "$@"
 
 ENGINE=${SPEAK_ENGINE:-espeak-ng}
 # Piper speaks slowly at its normal speed, so it defaults to 1.5
@@ -16,13 +17,53 @@ PIPER_DATA_DIR=${PIPER_DATA_DIR:-$HOME/.local/share/piper-voices}
 PIPER_VOICE=${PIPER_VOICE:-en_US-lessac-medium}
 KOKORO_PYTHON=${KOKORO_PYTHON:-$HOME/.local/share/kokoro/bin/python}
 KOKORO_VOICE=${KOKORO_VOICE:-af_heart}
-RUN_DIR=${XDG_RUNTIME_DIR:-/tmp}
-PIDFILE=$RUN_DIR/claude-speak-reply.pid
-WAV=$RUN_DIR/claude-speak-reply.wav
+# Private per-user directory for the reader record, its lock, and the audio of each reading
+RUN_DIR=${XDG_RUNTIME_DIR:-$HOME/.cache}/claude-read-aloud
+PIDFILE=$RUN_DIR/reader.pid
+LOCKFILE=$RUN_DIR/reader.lock
 SESSIONS_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/claude-read-aloud/sessions
+
+# Prints field N of /proc/PID/stat, counted from the field after the command name
+stat_field() {
+  [ -r "/proc/$1/stat" ] && sed 's/.*) //' "/proc/$1/stat" | cut -d' ' -f"$2"
+}
+
+# Prints the start time of a process, so that a reused PID does not match an old record
+start_time() {
+  stat_field "$1" 20
+}
+
+# Creates the runtime directory, and refuses one that another user owns or can write to
+private_run_dir() {
+  [ -d "$RUN_DIR" ] || { mkdir -p "${RUN_DIR%/*}" && mkdir -m 700 "$RUN_DIR"; } 2>/dev/null
+  if [ ! -O "$RUN_DIR" ] || [ -n "$(find "$RUN_DIR" -maxdepth 0 -perm /022)" ]; then
+    echo "speak-reply: $RUN_DIR must belong to you and be private" >&2
+    return 1
+  fi
+}
+
+# Runs a command while it holds the reader lock. The lock covers the reader record.
+locked() {
+  private_run_dir && (flock -w 5 9 && "$@") 9>"$LOCKFILE"
+}
+
+# Removes the reader record if it still describes this reader
+clear_record() {
+  local pid rest
+  read -r pid rest <"$PIDFILE" 2>/dev/null && [ "$pid" = "$$" ] && rm -f "$PIDFILE"
+}
 
 # Detached mode: speak stdin with the chosen engine
 if [ "$1" = "--speak" ]; then
+  WAV=''
+  # Remove the audio and the record on exit, also when a new reply or --stop ends this reading
+  trap 'rm -f "$WAV"; locked clear_record' EXIT
+  trap 'exit 143' TERM INT HUP
+  # install.sh calls this mode directly, before any reply has created the runtime directory
+  private_run_dir || exit 1
+  case "$ENGINE" in
+    piper | kokoro) WAV=$(mktemp "$RUN_DIR/reading-XXXXXX.wav") || exit 1 ;;
+  esac
   case "$ENGINE" in
     espeak-ng)
       # 170 words per minute at speed 1
@@ -30,8 +71,9 @@ if [ "$1" = "--speak" ]; then
       ;;
     piper)
       # Piper sets phoneme length, so a faster speed is a smaller length scale
+      # The text goes in on stdin: an argument is visible to other users and has a size limit
       "$PIPER_BIN" --data-dir "$PIPER_DATA_DIR" -m "$PIPER_VOICE" -f "$WAV" \
-        --length-scale "$(awk -v s="$SPEED" 'BEGIN { printf "%.3f", 1 / s }')" -- "$(cat)" && aplay -q "$WAV"
+        --length-scale "$(awk -v s="$SPEED" 'BEGIN { printf "%.3f", 1 / s }')" && aplay -q "$WAV"
       ;;
     kokoro)
       # Offline: the model is already in the Hugging Face cache from setup
@@ -51,20 +93,41 @@ if ! [[ "$SPEED" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v s="$SPEED" 'BEGIN { exit
 fi
 
 # Stops the current reading. With a session ID, only a reading that this session started.
+# Call it through locked.
 stop_reading() {
-  local pid owner
+  local pid started owner
   [ -f "$PIDFILE" ] || return 0
-  read -r pid owner <"$PIDFILE"
+  read -r pid started owner <"$PIDFILE"
   [ -z "${1:-}" ] || [ "$1" = "$owner" ] || return 0
+  # Signal only the reader that wrote the record, not a later process that reuses its PID
+  [ -n "$pid" ] && [ "$(start_time "$pid")" = "$started" ] || return 0
   kill -- -"$pid" 2>/dev/null
 }
 
-# Speaks TEXT for SESSION in the background, after it stops the previous reading.
-# setsid makes the speaker a process group leader, so its PID is the group ID.
-start_reading() {
+# Stops the previous reading and starts one for TEXT and SESSION. Call it through locked.
+# setsid makes the reader a process group leader, so its PID is the group ID. The reader gets
+# the text as a here-string, not from a pipe: a writer in a pipeline would inherit the lock and
+# could block on a long reply until the reader, which takes the lock when it exits, gives up.
+# 9>&- keeps the reader itself from holding the lock while it speaks.
+launch_reader() {
+  local pid started
   stop_reading
-  printf '%s\n' "$2" | setsid "$0" --speak >/dev/null 2>&1 &
-  echo "$! $1" >"$PIDFILE"
+  setsid "$0" --speak <<<"$2" 9>&- >/dev/null 2>&1 &
+  pid=$!
+  # Hold the lock until the reader leads its own group. Before that, a stop for the next reply
+  # would find no group to signal, and both replies would play.
+  for _ in $(seq 50); do
+    [ "$(stat_field "$pid" 3)" = "$pid" ] && break
+    sleep 0.02
+  done
+  # 0 never matches: a reader that already ended must not be signalled later
+  started=$(start_time "$pid") || started=0
+  echo "$pid ${started:-0} $1" >"$PIDFILE"
+}
+
+# Speaks TEXT for SESSION in the background
+start_reading() {
+  locked launch_reader "$1" "$2"
 }
 
 # Prints the switch file of a session. Fails on an ID that is not safe in a file path.
@@ -91,7 +154,7 @@ set_session() {
       ;;
     off)
       rm -f "$file"
-      stop_reading "$session"
+      locked stop_reading "$session"
       ;;
     status) ;;
     *)
@@ -104,12 +167,12 @@ set_session() {
 
 case "$1" in
   --stop)
-    stop_reading
+    locked stop_reading
     exit 0
     ;;
   --off)
     find "$SESSIONS_DIR" -type f -delete 2>/dev/null
-    stop_reading
+    locked stop_reading
     echo "Read-aloud is off for all sessions."
     exit 0
     ;;

@@ -53,10 +53,11 @@ need the network and large downloads, so test them by hand and say so in the PR.
 ## Invariants
 
 **Hook contract.** The Stop hook reads only `session_id`, `last_assistant_message`, and
-`stop_hook_active`, and honors the last one. It returns at once: speech runs in a new session
-(`setsid`), so its PID is the process group ID in `claude-speak-reply.pid`. A new reply kills that
-whole group, which stops any engine and its player. Keep that file and the detach in step when you
-add an engine.
+`stop_hook_active`, and honors the last one. It returns at once: the reader runs in a new session
+(`setsid`), so its PID is its process group ID, and stopping a reading kills that whole group, which
+stops any engine and its player. The reader gets the text on stdin, never as an argument (arguments
+are visible to other users and limited to 128 KiB), and each Piper or Kokoro reading writes its own
+temporary WAV, which the reader removes when it exits or is stopped.
 
 **Switch.** Speech is off unless the session turned it on. A session is on when the file
 `${XDG_STATE_HOME:-~/.local/state}/claude-read-aloud/sessions/<session_id>` exists. The session ID
@@ -68,9 +69,17 @@ from writing the switch or killing the reader. The hook then blocks the expansio
 costs no model turn. `command_args` arrive as JSON data, so never put them in a shell string. Only a
 successful change to on speaks a confirmation.
 
-**Readings.** One reading plays at a time, for all sessions: a new reply stops the current one. The
-PID file holds the reader's PID (its process group ID) and the session that started it, so
-`/read-aloud off` stops only a reading from its own session, while `--stop` and `--off` stop any.
+**Readings.** One reading plays at a time, for all sessions: a new reply stops the current one.
+Runtime files live in a private directory, `${XDG_RUNTIME_DIR:-~/.cache}/claude-read-aloud` (mode
+700, refused if another user owns it or can write to it), never in a shared `/tmp` path.
+`reader.pid` records the reader's PID, its start time from `/proc/<pid>/stat`, and the session that
+started it. A stop signals the group only when the start time still matches, so a reused PID is
+never signalled; `/read-aloud off` stops only a reading from its own session, while `--stop` and
+`--off` stop any. `reader.lock` (`flock`) covers stop, launch, and record update together, and the
+launcher keeps it until the new reader leads its own group, so two replies that end at the same time
+cannot both play. Nothing that outlives the launch may hold the lock: start the reader with `9>&-`
+and feed it with a here-string, not a pipeline, whose writer would inherit the lock and could
+deadlock with a reader that takes the lock on exit.
 
 **Settings.** Engine options reach the hook only as environment variables in the hook command
 (`SPEAK_ENGINE`, `SPEAK_SPEED`, and the per-engine variables). The `/read-aloud` hook command is the

@@ -260,7 +260,7 @@ Type `/read-aloud` in Claude Code. You should see and hear "Read-aloud is on for
 ## Uninstall
 
 1. Delete the `Stop` and `UserPromptExpansion` entries whose command contains `speak-reply.sh` from `~/.claude/settings.json`.
-2. Delete `~/.claude/hooks/speak-reply.sh`, `~/.claude/skills/read-aloud/`, and `~/.local/state/claude-read-aloud/`.
+2. Delete `~/.claude/hooks/speak-reply.sh`, `~/.claude/skills/read-aloud/`, and `~/.local/state/claude-read-aloud/`. If `XDG_RUNTIME_DIR` is not set in your session, also delete `~/.cache/claude-read-aloud/`. Otherwise, its runtime files are removed when you log out.
 3. Optional: remove the engine. Run `uv tool uninstall piper-tts` and delete `~/.local/share/piper-voices/`, or delete `~/.local/share/kokoro/` and the Kokoro files in `~/.cache/huggingface/`.
 
 ## Limits

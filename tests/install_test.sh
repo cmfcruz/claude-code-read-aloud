@@ -17,12 +17,17 @@ HOOK=$HOME/.claude/hooks/speak-reply.sh
 SKILL=$HOME/.claude/skills/read-aloud/SKILL.md
 SESSIONS_DIR=$XDG_STATE_HOME/claude-read-aloud/sessions
 SPOKEN=$WORK/spoken
+PLAYED=$WORK/played
+RUN_DIR=$XDG_RUNTIME_DIR/claude-read-aloud
 
-# Stub: records its arguments and stdin. STUB_SLEEP delays it, to test that a new reply stops it.
+# Stub: records its arguments and stdin in SPOKEN, and appends each reading to PLAYED.
+# STUB_SLEEP delays it, to test that a new reply stops it.
 cat >"$WORK/bin/espeak-ng" <<EOF
 #!/usr/bin/env bash
 sleep "\${STUB_SLEEP:-0}"
-{ printf 'ARGS: %s\n' "\$*"; cat; } >"$SPOKEN"
+text=\$(cat)
+printf '%s\n' "\$text" >>"$PLAYED"
+printf 'ARGS: %s\n%s\n' "\$*" "\$text" >"$SPOKEN"
 EOF
 chmod +x "$WORK/bin/espeak-ng"
 export PATH=$WORK/bin:$PATH
@@ -96,6 +101,19 @@ check "install rejects a speed above 3" [ $? -ne 0 ]
 "$ROOT/install.sh" -y nope </dev/null >"$WORK/install5.log" 2>&1
 check "install rejects an unknown engine" [ $? -ne 0 ]
 
+cp "$SETTINGS" "$WORK/settings.saved"
+: >"$SETTINGS"
+"$ROOT/install.sh" -y espeak-ng </dev/null >"$WORK/install6.log" 2>&1
+check "install treats an empty settings file as no settings" [ $? -eq 0 ]
+check "install registers both hooks in an empty settings file" \
+  bash -c "[ \"\$(jq '[.hooks.Stop[], .hooks.UserPromptExpansion[]] | length' '$SETTINGS')\" -eq 2 ]"
+
+echo '[]' >"$SETTINGS"
+"$ROOT/install.sh" -y espeak-ng </dev/null >"$WORK/install7.log" 2>&1
+check "install rejects settings that are not a JSON object" [ $? -ne 0 ]
+check "install leaves rejected settings unchanged" [ "$(cat "$SETTINGS")" = "[]" ]
+cp "$WORK/settings.saved" "$SETTINGS"
+
 # --- speak-reply.sh ---
 
 # Runs the Stop hook for SESSION with the hook JSON
@@ -146,10 +164,11 @@ SPEAK_SPEED=1.5 speak '{"last_assistant_message":"Fast."}'
 wait_spoken
 check "hook converts speed 1.5 to 255 words per minute" grep -q "^ARGS: -s 255" "$SPOKEN"
 
-# Stub piper: records its arguments, so the test can check the length scale
+# Stub piper: records its arguments and stdin. STUB_SLEEP delays it, like the espeak-ng stub.
 cat >"$WORK/bin/piper" <<EOF
 #!/usr/bin/env bash
-printf 'ARGS: %s\n' "\$*" >"$SPOKEN"
+sleep "\${STUB_SLEEP:-0}"
+{ printf 'ARGS: %s\n' "\$*"; cat; } >"$SPOKEN"
 EOF
 chmod +x "$WORK/bin/piper"
 piper_speak() {
@@ -159,12 +178,33 @@ piper_speak() {
 rm -f "$SPOKEN"
 piper_speak
 wait_spoken
-check "piper defaults to speed 1.5 (length scale 0.667)" grep -q -- "--length-scale 0.667 " "$SPOKEN"
+check "piper defaults to speed 1.5 (length scale 0.667)" grep -q -- "--length-scale 0.667$" "$SPOKEN"
+check "piper gets the reply on stdin, not as an argument" \
+  bash -c "grep -qxF 'Piper.' '$SPOKEN' && ! grep -q '^ARGS:.*Piper' '$SPOKEN'"
 
 rm -f "$SPOKEN"
 SPEAK_SPEED=1 piper_speak
 wait_spoken
-check "piper uses SPEAK_SPEED when it is set" grep -q -- "--length-scale 1.000 " "$SPOKEN"
+check "piper uses SPEAK_SPEED when it is set" grep -q -- "--length-scale 1.000$" "$SPOKEN"
+sleep 0.5
+check "a finished reading leaves no audio file" bash -c "! compgen -G '$RUN_DIR/*.wav' >/dev/null"
+
+# A reply longer than the 128 KiB limit for one command-line argument
+rm -f "$SPOKEN"
+LONG=$(printf 'word %.0s' $(seq 30000))
+printf '%s' "$LONG" | jq -Rs '{session_id: "session-a", last_assistant_message: .}' \
+  | PIPER_BIN=$WORK/bin/piper SPEAK_ENGINE=piper "$HOOK"
+wait_spoken
+sleep 0.5
+check "piper gets a reply longer than the argument size limit" [ "$(grep -o word "$SPOKEN" | wc -l)" -eq 30000 ]
+
+rm -f "$SPOKEN"
+STUB_SLEEP=3 PIPER_BIN=$WORK/bin/piper SPEAK_ENGINE=piper "$HOOK" <<<'{"session_id":"session-a","last_assistant_message":"Slow."}'
+sleep 0.5
+"$HOOK" --stop
+sleep 0.5
+check "a stopped reading leaves no audio file" bash -c "! compgen -G '$RUN_DIR/*.wav' >/dev/null"
+check "a stopped reading removes its record" [ ! -e "$RUN_DIR/reader.pid" ]
 
 rm -f "$SPOKEN"
 speak '{"last_assistant_message":"Loop.","stop_hook_active":true}'
@@ -178,6 +218,27 @@ speak '{"last_assistant_message":"Second reply."}'
 wait_spoken
 sleep 3
 check "a new reply stops the previous reading" bash -c "grep -q 'Second reply' '$SPOKEN' && ! grep -q 'First reply' '$SPOKEN'"
+check "a finished reading removes its record" [ ! -e "$RUN_DIR/reader.pid" ]
+check "the runtime directory is private" [ "$(stat -c %a "$RUN_DIR")" = 700 ]
+
+# Two replies that end at the same time: only one may play
+rm -f "$PLAYED"
+STUB_SLEEP=2 speak '{"last_assistant_message":"Reply one."}' &
+STUB_SLEEP=2 speak_as session-a '{"last_assistant_message":"Reply two."}' &
+wait
+sleep 3
+check "two replies at the same time play only one" [ "$(wc -l <"$PLAYED")" -eq 1 ]
+
+# A stale record must not signal a process group that reuses the PID
+setsid sleep 30 &
+UNRELATED=$!
+sleep 0.2
+echo "$UNRELATED 1 session-a" >"$RUN_DIR/reader.pid"
+"$HOOK" --stop
+sleep 0.2
+check "a stale record does not stop an unrelated process group" kill -0 "$UNRELATED"
+kill -- -"$UNRELATED" 2>/dev/null
+rm -f "$RUN_DIR/reader.pid"
 
 # --- Per-session switch ---
 
